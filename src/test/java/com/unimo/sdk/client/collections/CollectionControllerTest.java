@@ -71,16 +71,34 @@ class CollectionControllerTest {
   }
 
   private static CollectionController collection(FakeRemote remote) {
-    CollectionController c = new CollectionController("id", "KV", "c", new byte[32], null, null);
+    return collection(remote, "KV");
+  }
+
+  private static CollectionController collection(FakeRemote remote, String type) {
+    CollectionController c = new CollectionController("id", type, "c", new byte[32], null, null);
     c.remote = remote;
     return c;
   }
 
   /** A stored blob holding {@code key → value}, as the server would hand it out at {@code version}. */
   private static Tasker.DownloadResult blob(String key, Object value, int version) {
-    CollectionController scratch = CollectionController.createNew("c", "KV", null, "member");
+    return blob("KV", key, value, version);
+  }
+
+  private static Tasker.DownloadResult blob(String type, String key, Object value, int version) {
+    CollectionController scratch = CollectionController.createNew("c", type, null, "member");
     if (key != null) scratch.content().set(key, value);
     return new Tasker.DownloadResult("e", scratch.serialize(), version);
+  }
+
+  /** A drive node's id: 32 bytes as hex, the longest key a collection takes. */
+  private static final String NODE = String.join("", Collections.nCopies(32, "ab"));
+
+  /** A file node of a drive's index, with {@code changed} fields laid over it. */
+  private static Map<String, Object> file(Object... changed) {
+    Map<String, Object> node = Json.obj("p", "", "n", "a.txt", "t", 1L, "k", "key", "s", 1L, "v", 1L);
+    node.putAll(Json.obj(changed));
+    return node;
   }
 
   @SuppressWarnings("unchecked")
@@ -176,6 +194,32 @@ class CollectionControllerTest {
   }
 
   @Test
+  void aSaveWaitsForTheOneInFlight() {
+    // The content forgets what an upload carried only while no later save has begun.
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob(null, null, 1));
+    CompletableFuture<Tasker.UploadResult> first = new CompletableFuture<>();
+    remote.onUpload = () -> first;
+    CollectionController c = collection(remote);
+    KVContent kv = c.load(NO_SOCKET, false).join();
+    kv.set("a", 1L);
+    c.save();
+    kv.set("b", 2L);
+    CompletableFuture<Void> second = c.save();
+    assertEquals(1, remote.uploaded().size());
+
+    remote.onUpload = () -> stored(3);
+    first.complete(new Tasker.UploadResult(2, "e", 0, 0));
+    second.join();
+
+    List<Object[]> uploads = remote.uploaded();
+    assertEquals(2, uploads.size());
+    assertEquals(2, uploads.get(1)[1], "pinned to what the first one stored");
+    assertNull(kv.getPendingChanges());
+    assertEquals(3, c.getVersion());
+  }
+
+  @Test
   void aFlushThatMeetsANewerVersionMergesAndUploadsAgainBeforeItCompletes() {
     // Whoever flushes and then logs out must be able to rely on it: completed means stored.
     FakeRemote remote = new FakeRemote();
@@ -240,6 +284,53 @@ class CollectionControllerTest {
     assertEquals(7, c.getVersion());
     assertNull(kv.getPendingChanges());
     c.dispose();
+  }
+
+  // The "VFS collection" cases of sdk-ts tests/cache.test.ts; the cache one has no port (no cache here).
+
+  @Test
+  void aDriveIndexKeepsARenameFromAnotherDeviceAndAnEditFromThisOne() {
+    FakeRemote remote = new FakeRemote();
+    AtomicReference<Tasker.DownloadResult> server = new AtomicReference<>(blob("VFS", NODE, file(), 3));
+    remote.onDownload = () -> CompletableFuture.completedFuture(server.get());
+    CollectionController c = collection(remote, "VFS");
+    KVContent drive = c.load(NO_SOCKET, false).join();
+
+    drive.patch(NODE, Json.obj("s", 2L, "v", 2L));
+    server.set(blob("VFS", NODE, file("n", "b.txt"), 4));
+    c.pullIfNewer(4).join();
+
+    assertEquals(file("n", "b.txt", "s", 2L, "v", 2L), drive.get(NODE));
+    c.dispose();
+  }
+
+  @Test
+  void aDriveIndexKeepsARenameFromAnotherDeviceOfANodeChangedHereWhileItsFirstSaveRan() {
+    FakeRemote remote = new FakeRemote();
+    AtomicReference<Tasker.DownloadResult> server = new AtomicReference<>(blob("VFS", null, null, 3));
+    remote.onDownload = () -> CompletableFuture.completedFuture(server.get());
+    CompletableFuture<Tasker.UploadResult> upload = new CompletableFuture<>();
+    remote.onUpload = () -> upload;
+    CollectionController c = collection(remote, "VFS");
+    KVContent drive = c.load(NO_SOCKET, false).join();
+
+    drive.set(NODE, file());
+    CompletableFuture<Void> saving = c.flush();
+    drive.patch(NODE, Json.obj("s", 2L, "v", 2L));
+    upload.complete(new Tasker.UploadResult(4, "e", 0, 0));
+    saving.join();
+    server.set(blob("VFS", NODE, file("n", "b.txt"), 5));
+    c.pullIfNewer(5).join();
+
+    assertEquals(file("n", "b.txt", "s", 2L, "v", 2L), drive.get(NODE));
+    c.dispose();
+  }
+
+  @Test
+  void aCollectionTypeThatHasNoContentYetIsRefused() {
+    CodedException refused =
+        assertThrows(CodedException.class, () -> CollectionController.createNew("c", "LIST", null, "member"));
+    assertEquals("UNSUPPORTED_COLLECTION_TYPE", refused.getCode());
   }
 
   @Test

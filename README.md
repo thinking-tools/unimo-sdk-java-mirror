@@ -21,7 +21,7 @@ with the gateway and the TS SDK.
 | 7 | WebSocket `Search` (typing suggestions + full web search) + `Connection` request/response | ✅ done — **live-verified** (suggest round-trip + error-frame path; full results need gateway search providers) |
 | 8 | WebSocket `LLM` (streamed text turns, cancel) | ✅ ported from TS `LLM.ts` — the live round-trip self-skips when the gateway has no model configured |
 
-**Feature-complete** vs the TypeScript SDK (the only TS gaps are also stubs there: `VFS`/`LIST`/`CRDTLIST` collection types, and the Tasker reactive task-queue/progress UI convenience). `Search` is a **Java-first** addition — the TS SDK has no search client yet; it speaks the gateway's WS `search` domain directly.
+**Feature-complete** vs the TypeScript SDK (the only TS gaps are also stubs there: `LIST`/`CRDTLIST` collection types, and the Tasker reactive task-queue/progress UI convenience). `Search` is a **Java-first** addition — the TS SDK has no search client yet; it speaks the gateway's WS `search` domain directly.
 
 Live coverage: **46 checks** in `IntegrationRunner` (email OTP → register/login/unlock · member add/remove + key rotation · reauth · single + multi-chunk encrypted storage + CAS · KV collection create/reload/rotate · billing catalog/state · full invite create→claim→finalize→login · WebSocket `vault:event` push · search suggest round-trip · model turn round-trip · Account wrapper · collection watch: live edit, reconnect catch-up, manifest update; the full search-results checks self-skip loudly when the gateway lacks working search providers, the model turn when it has no model; set `UNIMO_SEARCH_LIVE=1` / `UNIMO_LLM_LIVE=1` to FAIL instead). Offline cross-language conformance: **45/45**.
 

@@ -690,7 +690,7 @@ public final class VaultController {
   }
 
   /**
-   * Create a KV collection: upload its initial blob (CAS first-write), then sign the manifest with
+   * Create a collection: upload its initial blob (CAS first-write), then sign the manifest with
    * the updated collections list. Manager-only. Until the manifest lists it the collection is in
    * no list: a create that fails leaves nothing behind for a later update to commit.
    */

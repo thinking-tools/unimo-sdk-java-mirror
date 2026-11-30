@@ -20,8 +20,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * Port of {@code sdk/ts/src_ts/client/collections/Collection.ts}. One synced collection. The
  * on-disk blob is {@code [LE-uint32 metaLen][meta JSON][content bytes]}, AEAD-encrypted with the
- * collection's own key and stored at {@code fileId = colId} via {@link Tasker}. Only the KV type
- * is implemented (matching the TS, where VFS/LIST/CRDTLIST are stubs).
+ * collection's own key and stored at {@code fileId = colId} via {@link Tasker}. The KV and VFS
+ * types are implemented (matching the TS, where LIST/CRDTLIST are stubs).
  *
  * <p>Threads (Java only; the TS original has one): the app's thread, the save timer and the network
  * threads all come here. Two locks keep them apart, always taken in the same order:
@@ -77,6 +77,8 @@ public final class CollectionController {
   private boolean disposed;
   /** Saves that failed in a row: a conflict that will not resolve, or a server that is down, is not hammered. */
   private int failedSaves;
+  /** Done once the last save asked for is over: the next one starts then (see {@link #save()}). */
+  private CompletableFuture<Void> lastSave = CompletableFuture.completedFuture(null);
 
   Remote remote =
       new Remote() {
@@ -121,10 +123,18 @@ public final class CollectionController {
   }
 
   private static KVContent create(String type) {
-    if (!Consts.COLLECTION_TYPE_KV.equals(type)) {
+    requireKeyedMap(type);
+    return new KVContent();
+  }
+
+  /**
+   * The working collection types. Both are a keyed map in the same wire format, which is why
+   * loading, merging and saving treat every content as a {@link KVContent}.
+   */
+  private static void requireKeyedMap(String type) {
+    if (!Consts.COLLECTION_TYPE_KV.equals(type) && !Consts.COLLECTION_TYPE_VFS.equals(type)) {
       throw new CodedException("Unsupported collection type: " + type, "UNSUPPORTED_COLLECTION_TYPE");
     }
-    return new KVContent();
   }
 
   // ── blob (de)serialization: [LE-uint32 metaLen][meta JSON][content] ──
@@ -194,9 +204,7 @@ public final class CollectionController {
         .download()
         .thenApply(
             dl -> {
-              if (!Consts.COLLECTION_TYPE_KV.equals(colType)) {
-                throw new CodedException("Unsupported collection type: " + colType, "UNSUPPORTED_COLLECTION_TYPE");
-              }
+              requireKeyedMap(colType);
               byte[][] parts = parsePayload(dl.data);
               Map<String, Object> loaded = metaOf(parts[0], dl.version);
               KVContent kv = KVContent.deserialize(parts[1]);
@@ -217,14 +225,26 @@ public final class CollectionController {
    * device stored a version first, it pulls, merges and uploads again, a few times at most, and
    * fails if the edits are still unsaved then (they stay pending for the next save). A disposed
    * collection with unsaved edits fails as {@code DISPOSED}.
+   *
+   * <p>One save at a time, so one upload at a time: the content forgets what an upload carried
+   * only while no later save has begun ({@link KVContent#clearPending}). The TS original aborts
+   * the earlier upload; an upload here cannot be aborted, so the later save waits for it.
    */
   public CompletableFuture<Void> save() {
-    return save(SAVE_ATTEMPTS)
+    CompletableFuture<Void> over = new CompletableFuture<>();
+    CompletableFuture<Void> earlier;
+    synchronized (lock) {
+      earlier = lastSave;
+      lastSave = over;
+    }
+    return earlier
+        .thenCompose(x -> save(SAVE_ATTEMPTS))
         .whenComplete(
             (saved, err) -> {
               synchronized (lock) {
                 failedSaves = err == null ? 0 : failedSaves + 1;
               }
+              over.complete(null);
             });
   }
 
@@ -234,13 +254,13 @@ public final class CollectionController {
       if (tasker == null || content == null) return CompletableFuture.completedFuture(null);
       kv = content;
     }
-    Map<String, Object> uploaded;
+    Object sent;
     CompletableFuture<Tasker.UploadResult> upload;
     // One step against a pull: a blob serialized before a merge but pinned to the version after
     // it would overwrite what the merge brought.
     synchronized (kv) {
-      if (kv.getPendingChanges() == null) return CompletableFuture.completedFuture(null);
-      uploaded = kv.pendingSnapshot();
+      if (!kv.hasPending()) return CompletableFuture.completedFuture(null);
+      sent = kv.beginSave();
       byte[] blob = serialize();
       int expected = getVersion();
       synchronized (lock) { // started under the lock dispose() takes: once dispose() has returned, no upload begins
@@ -262,7 +282,7 @@ public final class CollectionController {
                 synchronized (kv) {
                   overtaken = getVersion() > stored;
                   setVersion(stored);
-                  kv.clearPending(uploaded);
+                  kv.clearPending(sent);
                 }
                 return overtaken ? pullAndMerge().thenApply(merged -> (Void) null) : CompletableFuture.<Void>completedFuture(null);
               }
@@ -311,10 +331,10 @@ public final class CollectionController {
                   synchronized (lock) {
                     meta = pulled;
                   }
-                  if (Consts.COLLECTION_TYPE_KV.equals(colType)) kv.merge(KVContent.deserialize(parts[1]));
+                  kv.merge(KVContent.deserialize(parts[1]));
                 }
               }
-              if (kv.getPendingChanges() != null) scheduleSave();
+              if (kv.hasPending()) scheduleSave();
               return newer;
             });
   }
@@ -338,7 +358,7 @@ public final class CollectionController {
       contentSub =
           kv.data.onChange(
               m -> {
-                if (kv.getPendingChanges() != null) scheduleSave();
+                if (kv.hasPending()) scheduleSave();
               });
       t = tasker;
     }

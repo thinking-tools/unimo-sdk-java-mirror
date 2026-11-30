@@ -43,8 +43,9 @@ import java.util.function.Supplier;
  */
 public final class Tasker {
   private static final int MAX_CAS_RETRIES = 5;
-  private static final int MAX_BUSY_RETRIES = 3;
+  private static final int MAX_RESENDS = 3;
   private static final long MAX_BUSY_WAIT_MS = 5_000;
+  private static final long MAX_RATE_LIMIT_WAIT_MS = 60_000;
   private static final String OCTET = "application/octet-stream";
   private static final ExecutorService POOL =
       Executors.newCachedThreadPool(
@@ -384,7 +385,7 @@ public final class Tasker {
   // ── download ──
 
   private DownloadResult doDownload(VaultController v, String fileId, byte[] encKey) {
-    ApiClient.ApiResponse head = authedSend(v, "GET", fileUrl(v, fileId), null, Collections.emptyMap()).join();
+    ApiClient.ApiResponse head = headSend(v, "GET", fileId, null, Collections.emptyMap());
     if (head.status == 404) throw new CodedException("Not found", "NOT_FOUND");
     if (head.status == 410) throw new CodedException("File is trashed", "TRASHED");
     if (!head.ok()) throw new CodedException("GET failed: " + head.status, "GET_FAILED");
@@ -473,20 +474,35 @@ public final class Tasker {
   }
 
   private ApiClient.ApiResponse commit(VaultController v, String fileId, byte[] body, Map<String, String> headers) {
-    return retryWhileBusy(() -> authedSend(v, "PUT", fileUrl(v, fileId), body, headers).join(), Tasker::sleep);
+    return headSend(v, "PUT", fileId, body, headers);
   }
 
   /**
-   * Pure retry policy for 503 {@code BUSY}: another write to the same file was still running when
-   * the gateway gave up waiting for it. Nothing was done, so the same request goes again after
-   * {@code Retry-After} — a head commit that failed here would throw away every chunk already
-   * uploaded. {@code sleep} blocks the calling (upload worker) thread.
+   * A request for {@code fileId}'s head (probe, download, commit), sent again while the gateway
+   * asks to wait.
+   *
+   * <p>ponytail: chunk transfers and {@link #delete} are not sent again (they run without a thread
+   * to wait on), which only a collection of more than one chunk would meet; give them a timer when
+   * this SDK moves file bytes.
    */
-  static ApiClient.ApiResponse retryWhileBusy(Supplier<ApiClient.ApiResponse> send, LongConsumer sleep) {
-    for (int retry = 0; ; retry++) {
+  private ApiClient.ApiResponse headSend(
+      VaultController v, String method, String fileId, byte[] body, Map<String, String> headers) {
+    return sendUntilAnswered(() -> authedSend(v, method, fileUrl(v, fileId), body, headers).join(), Tasker::sleep);
+  }
+
+  /**
+   * Pure resend policy for the two answers after which the gateway did nothing, so the same request
+   * goes again after {@code Retry-After}. 429: the vault used up its requests for this window. 503
+   * {@code BUSY}: another write to the same file was still running when the gateway gave up waiting
+   * for it, and a head commit that failed here would throw away every chunk already uploaded.
+   * {@code sleep} blocks the calling (transfer worker) thread.
+   */
+  static ApiClient.ApiResponse sendUntilAnswered(Supplier<ApiClient.ApiResponse> send, LongConsumer sleep) {
+    for (int resend = 0; ; resend++) {
       ApiClient.ApiResponse r = send.get();
-      if (retry == MAX_BUSY_RETRIES || !isBusy(r)) return r;
-      sleep.accept(Math.min(headerInt(r, "retry-after", 1) * 1000L, MAX_BUSY_WAIT_MS));
+      long longestWaitMs = r.status == 429 ? MAX_RATE_LIMIT_WAIT_MS : isBusy(r) ? MAX_BUSY_WAIT_MS : 0;
+      if (resend == MAX_RESENDS || longestWaitMs == 0) return r;
+      sleep.accept(Math.min(headerInt(r, "retry-after", 1) * 1000L, longestWaitMs));
     }
   }
 
@@ -504,7 +520,7 @@ public final class Tasker {
       Thread.sleep(ms);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      throw new CodedException("Upload interrupted", "INTERRUPTED", e);
+      throw new CodedException("Transfer interrupted", "INTERRUPTED", e);
     }
   }
 
@@ -548,7 +564,7 @@ public final class Tasker {
   }
 
   private Probe headProbe(VaultController v, String fileId) {
-    return Probe.of(authedSend(v, "HEAD", fileUrl(v, fileId), null, Collections.emptyMap()).join());
+    return Probe.of(headSend(v, "HEAD", fileId, null, Collections.emptyMap()));
   }
 
   private Map<String, String> authHeaders(VaultController v) {

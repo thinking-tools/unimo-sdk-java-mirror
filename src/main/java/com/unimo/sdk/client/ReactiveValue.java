@@ -40,6 +40,11 @@ public final class ReactiveValue<T> {
     return value;
   }
 
+  /** Whether anyone listens: a producer can skip work nobody would see. */
+  public boolean observed() {
+    return !listeners.isEmpty();
+  }
+
   public void set(T next) {
     this.value = next;
     notifyListeners(next);

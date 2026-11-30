@@ -5,38 +5,77 @@ import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
  * Port of {@code sdk/ts/src_ts/client/collections/KV.ts}. A key→value map collection whose values
  * are JSON-compatible ({@code String}, {@code Long}, {@code Double}, {@code Boolean}, nested
- * {@code Map}/{@code List}, or null). Local edits accumulate in {@code pending} until the owning
+ * {@code Map}/{@code List}, or null). Local edits stay unsaved ops until the owning
  * {@link CollectionController} persists them. The reactive {@link #data} drives UI bindings.
  *
  * <p>Threads (Java only; the TS original has one): the app's thread, the save timer and the network
- * threads all come here, so every method holds this object's lock. Listeners of {@link #data} run
- * under that lock, on the thread that made the change: they must not block, and must not take a
- * lock that is ever held while calling in here (so never wait there for a save or a pull).
- * {@code set} and {@code delete} change the map inside {@link #data} in place: a copy per edit would
- * make a bulk sync quadratic. So read that map only through these methods or on the one thread that
- * writes, and a listener that hands it to another thread must hand over a copy.
+ * threads all come here, so every method holds this object's lock. Listeners of {@link #data} and
+ * {@link #changes} run under that lock, on the thread that made the change: they must not block,
+ * and must not take a lock that is ever held while calling in here (so never wait there for a save
+ * or a pull). Edits change the map inside {@link #data} in place: a copy per edit would make a bulk
+ * sync quadratic. So read that map only through these methods or on the one thread that writes, and
+ * a listener that hands it to another thread must hand over a copy.
  */
 public final class KVContent {
   public final ReactiveValue<Map<String, Object>> data = new ReactiveValue<>(new LinkedHashMap<>());
+  /** The keys whose value changed, told after {@link #data} holds the new state. */
+  public final ReactiveValue<Set<String>> changes = new ReactiveValue<>(Collections.emptySet());
 
-  private static final class Pending {
-    final boolean delete;
-    final Object value;
+  /**
+   * A local change the server has not confirmed. A patch carries only the fields that changed, so
+   * a merge keeps what another device changed in the rest of the value.
+   */
+  public static final class Op {
+    private enum Kind {
+      SET,
+      DELETE,
+      PATCH
+    }
 
-    Pending(boolean delete, Object value) {
-      this.delete = delete;
+    private final String key;
+    private final Kind kind;
+    private final Object value;
+
+    private Op(String key, Kind kind, Object value) {
+      this.key = key;
+      this.kind = kind;
       this.value = value;
+    }
+
+    public static Op set(String key, Object value) {
+      return new Op(key, Kind.SET, value);
+    }
+
+    public static Op delete(String key) {
+      return new Op(key, Kind.DELETE, null);
+    }
+
+    /** Change some fields of an object value; it cannot remove one. */
+    public static Op patch(String key, Map<String, Object> fields) {
+      return new Op(key, Kind.PATCH, Objects.requireNonNull(fields, "fields")); // here, not halfway through a batch
     }
   }
 
-  private final Map<String, Pending> pending = new LinkedHashMap<>();
+  /**
+   * Unsaved ops, in two piles: {@code sent} is what the save in flight (or the last one, when it
+   * failed) uploaded, {@code pending} what was done since. A change made during an upload never
+   * joins an op that upload carried, so once it lands a merge replays only what came after it.
+   */
+  private Map<String, Op> sent = new LinkedHashMap<>();
+
+  private final Map<String, Op> pending = new LinkedHashMap<>();
 
   public KVContent() {}
 
@@ -59,19 +98,37 @@ public final class KVContent {
     return data.get().get(key);
   }
 
-  public synchronized void set(String key, Object value) {
-    validateKey(key);
-    pending.put(key, new Pending(false, value));
-    data.update(m -> m.put(key, value));
+  public void set(String key, Object value) {
+    apply(Collections.singletonList(Op.set(key, value)));
   }
 
-  public synchronized boolean delete(String key) {
-    boolean had = data.get().containsKey(key);
-    if (had) {
-      pending.put(key, new Pending(true, null));
-      data.update(m -> m.remove(key));
+  public boolean delete(String key) {
+    return !apply(Collections.singletonList(Op.delete(key))).isEmpty();
+  }
+
+  /** {@link Op#patch} one key. False when the key is not there or holds no object. */
+  public boolean patch(String key, Map<String, Object> fields) {
+    return !apply(Collections.singletonList(Op.patch(key, fields))).isEmpty();
+  }
+
+  /**
+   * Apply several ops and notify once, so a burst costs one save. A delete of a key that is not
+   * there, or a patch of one that holds no object, does nothing. Returns the keys that changed.
+   */
+  public synchronized Set<String> apply(List<Op> ops) {
+    for (Op op : ops) if (op.kind == Op.Kind.SET) validateKey(op.key);
+    Map<String, Object> map = data.get();
+    Set<String> changed = new LinkedHashSet<>();
+    for (Op op : ops) {
+      if (!applyOp(map, op)) continue;
+      pending.put(op.key, fold(pending.get(op.key), op));
+      changed.add(op.key);
     }
-    return had;
+    if (!changed.isEmpty()) {
+      data.set(map);
+      changes.set(changed);
+    }
+    return changed;
   }
 
   public synchronized boolean has(String key) {
@@ -83,38 +140,94 @@ public final class KVContent {
   }
 
   /**
-   * Replace the local map with a remote snapshot, then re-apply local pending edits. The remote is
-   * the base, not a union with the local map: a key another device deleted must not survive here,
-   * or this device's next save re-uploads it.
+   * Replace the local map with a remote snapshot, then re-apply the unsaved ops. The remote is the
+   * base, not a union with the local map: a key another device deleted must not survive here, or
+   * this device's next save re-uploads it.
    */
   public synchronized void merge(KVContent remote) {
     Map<String, Object> merged = new LinkedHashMap<>(remote.data.get());
-    for (Map.Entry<String, Pending> e : pending.entrySet()) {
-      if (e.getValue().delete) merged.remove(e.getKey());
-      else merged.put(e.getKey(), e.getValue().value);
+    for (Map<String, Op> pile : Arrays.asList(sent, pending)) {
+      // A patch of a key another device deleted: the delete wins over a change to some of its fields.
+      pile.values().removeIf(op -> !applyOp(merged, op) && op.kind == Op.Kind.PATCH);
     }
+    Map<String, Object> before = data.get();
     data.set(merged);
-  }
-
-  /** Non-null (a snapshot of pending edits) when there are unsaved changes, else null. */
-  public synchronized Map<String, Object> getPendingChanges() {
-    if (pending.isEmpty()) return null;
-    Map<String, Object> out = new LinkedHashMap<>();
-    for (Map.Entry<String, Pending> e : pending.entrySet()) out.put(e.getKey(), e.getValue().value);
-    return out;
-  }
-
-  /** The pending ops as opaque tokens, taken before a save serializes (see {@link #clearPending}). */
-  public synchronized Map<String, Object> pendingSnapshot() {
-    return new LinkedHashMap<>(pending);
+    // Remote values are fresh objects, so finding what changed means comparing every value.
+    if (!changes.observed()) return;
+    Set<String> changed = new LinkedHashSet<>();
+    for (Map.Entry<String, Object> e : merged.entrySet()) {
+      if (!before.containsKey(e.getKey()) || !Objects.equals(before.get(e.getKey()), e.getValue())) changed.add(e.getKey());
+    }
+    for (String key : before.keySet()) if (!merged.containsKey(key)) changed.add(key);
+    if (!changed.isEmpty()) changes.set(changed);
   }
 
   /**
-   * Forget the ops in {@code uploaded} (a save's {@link #pendingSnapshot}). An op set or deleted
-   * during the upload is a different object and stays pending, like sdk-ts {@code clearPending}.
+   * Non-null when there are unsaved changes, else null: per key the value set, the fields patched,
+   * or null for a delete.
    */
-  public synchronized void clearPending(Map<String, Object> uploaded) {
-    for (Map.Entry<String, Object> e : uploaded.entrySet()) pending.remove(e.getKey(), e.getValue());
+  public synchronized Map<String, Object> getPendingChanges() {
+    Map<String, Op> all = unsaved();
+    if (all.isEmpty()) return null;
+    Map<String, Object> out = new LinkedHashMap<>();
+    for (Op op : all.values()) out.put(op.key, op.value);
+    return out;
+  }
+
+  public synchronized boolean hasPending() {
+    return !sent.isEmpty() || !pending.isEmpty();
+  }
+
+  /**
+   * A save starts: every unsaved op is in the upload that follows. What is handed back names this
+   * save to {@link #clearPending}.
+   */
+  public synchronized Object beginSave() {
+    sent = unsaved();
+    pending.clear();
+    return sent;
+  }
+
+  /**
+   * Forget what the save {@code save} names ({@link #beginSave}) uploaded. A save that a later one
+   * has replaced forgets nothing: the later one carries its ops too.
+   */
+  public synchronized void clearPending(Object save) {
+    if (save == sent) sent.clear();
+  }
+
+  /** Every unsaved op: what was done during an upload, folded onto what that upload carried. */
+  private Map<String, Op> unsaved() {
+    Map<String, Op> all = new LinkedHashMap<>(sent);
+    for (Op op : pending.values()) all.put(op.key, fold(all.get(op.key), op));
+    return all;
+  }
+
+  /**
+   * {@code op} made on top of {@code prior}, as the one op that stands for both. The server has
+   * nothing to patch under an unsaved set, so a patch of one stays a set, of the patched value.
+   */
+  private static Op fold(Op prior, Op op) {
+    if (op.kind != Op.Kind.PATCH || prior == null || prior.kind == Op.Kind.DELETE) return op;
+    return new Op(op.key, prior.kind, patched(prior.value, op.value));
+  }
+
+  /** Apply {@code op} to {@code map}. False when it deletes a key that is not there, or patches one that holds no object. */
+  private static boolean applyOp(Map<String, Object> map, Op op) {
+    Object current = map.get(op.key);
+    if (op.kind == Op.Kind.SET) map.put(op.key, op.value);
+    else if (op.kind == Op.Kind.DELETE && map.containsKey(op.key)) map.remove(op.key);
+    else if (op.kind == Op.Kind.PATCH && current instanceof Map) map.put(op.key, patched(current, op.value));
+    else return false;
+    return true;
+  }
+
+  /** {@code object} with {@code fields} laid over it, as a new map: both are JSON objects where a patch applies. */
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> patched(Object object, Object fields) {
+    Map<String, Object> out = new LinkedHashMap<>((Map<String, Object>) object);
+    out.putAll((Map<String, Object>) fields);
+    return out;
   }
 
   private void validateKey(String key) {

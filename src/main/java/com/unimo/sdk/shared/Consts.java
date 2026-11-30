@@ -105,6 +105,12 @@ public final class Consts {
   public static final long TIMESTAMP_TOLERANCE_MS = 60 * 1000;
 
   // ── Collections ──
+  /**
+   * The index of a drive: node id → {@code { p, n, t, k?, s?, v? }} (parent id, name, modified ms,
+   * file key, size, storage version; see ts-sdk {@code VFS.ts}) in the KV wire format, so it syncs
+   * and merges exactly like one. A node is changed with a patch, so a rename on one device and an
+   * edit on another both survive a merge. Tree rules belong to the reader.
+   */
   public static final String COLLECTION_TYPE_VFS = "VFS";
   public static final String COLLECTION_TYPE_KV = "KV";
   public static final String COLLECTION_TYPE_LIST = "LIST";

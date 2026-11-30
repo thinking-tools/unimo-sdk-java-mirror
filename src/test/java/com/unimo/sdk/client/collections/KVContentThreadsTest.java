@@ -106,7 +106,7 @@ class KVContentThreadsTest {
             go,
             () -> {
               while (writing.get()) {
-                kv.pendingSnapshot();
+                kv.beginSave();
                 kv.getPendingChanges();
                 kv.keys();
                 Json.parse(Helpers.fromUtf8(kv.serialize()));
@@ -133,7 +133,7 @@ class KVContentThreadsTest {
         start(
             go,
             () -> {
-              while (writing.get()) kv.clearPending(kv.pendingSnapshot());
+              while (writing.get()) kv.clearPending(kv.beginSave());
             });
     go.countDown();
     joinAll(writers);
@@ -142,7 +142,7 @@ class KVContentThreadsTest {
 
     assertEquals(Collections.emptyList(), failures);
     assertWritersLanded(kv);
-    kv.clearPending(kv.pendingSnapshot());
+    kv.clearPending(kv.beginSave());
     assertNull(kv.getPendingChanges());
     assertTrue(kv.keys().size() == WRITERS * KEYS);
   }
