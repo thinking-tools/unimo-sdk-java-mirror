@@ -3,6 +3,7 @@ package com.unimo.sdk.client;
 import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.client.collections.CollectionController;
 import com.unimo.sdk.client.collections.KVContent;
+import com.unimo.sdk.shared.Json;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -36,6 +37,10 @@ public final class Account {
       this.connection = new Connection(serviceUrl, vault);
       this.tasker = new Tasker(serviceUrl, connection);
       this.tasker.hookVault(vault); // before start(): the first open's catch-up must see the hook
+      this.tasker.onStorageFull = this::readMeter;
+      this.connection.on("vault:event", this::planChanged);
+      // Frames are live-only: a plan change pushed while the socket was down is caught up at each open.
+      this.connection.onOpen(this::catchUpWithPlan);
       this.connection.start();
       this.search = new Search(this.connection);
       this.llm = new LLM(this.connection);
@@ -67,6 +72,56 @@ public final class Account {
 
   public Billing billing() {
     return billing;
+  }
+
+  /**
+   * The plan, its limits and what is used of them, as the gateway last told it: at login, at each
+   * token refresh, each time the connection opens, on a plan change, and whenever {@link
+   * #refreshQuota} is called. Null until the gateway has sent one. It is the gateway's JSON as it came (the {@code Quota} type in ts-sdk
+   * {@code Billing.ts}): {@code storage}, {@code usage} and {@code asOf}, and on a server with billing
+   * {@code plan}, {@code limits} and, while the account waits for a free seat, {@code waiting} (its
+   * place in the line). Listeners run on an SDK thread.
+   */
+  public ReactiveValue<Map<String, Object>> quota() {
+    return vault.quota;
+  }
+
+  /**
+   * Read the meter now into {@link #quota} (after a refused request, or before showing it). Does
+   * nothing without an open connection: {@link #quota} keeps what it had.
+   */
+  public CompletableFuture<Void> refreshQuota() {
+    if (connection == null || !connection.isOpen()) return CompletableFuture.completedFuture(null);
+    return connection.request("quota:status", Json.obj("type", "quota:request")).send().thenAccept(vault::takeQuota);
+  }
+
+  /** {@link #refreshQuota} for the SDK's own triggers, which nobody awaits: a failure is logged. */
+  private void readMeter() {
+    refreshQuota()
+        .exceptionally(
+            e -> {
+              System.err.println("[Account] quota refresh failed: " + e);
+              return null;
+            });
+  }
+
+  /** {@code vault:event} handler for a plan change. Package-private for tests. */
+  void planChanged(Map<String, Object> msg) {
+    if ("subscription_changed".equals(msg.get("kind"))) catchUpWithPlan();
+  }
+
+  /** The plan may have changed, and the new one may have the room the old one had not: read the
+   *  meter, and what a save was refused goes up now. */
+  private void catchUpWithPlan() {
+    readMeter();
+    for (CollectionController c : vault.listCollections()) {
+      c.flush()
+          .exceptionally(
+              e -> {
+                System.err.println("[Account] save on catching up with the plan failed: " + e);
+                return null;
+              });
+    }
   }
 
   /** Live WebSocket (or null when keepAlive=false). */

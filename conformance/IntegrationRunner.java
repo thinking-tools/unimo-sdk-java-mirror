@@ -148,12 +148,15 @@ public final class IntegrationRunner {
     KVContent notes3 = await(c3c.getCollectionByName(tasker, "notes"));
     check("collection.survivesKeyRotation", notes3 != null && "hello collections".equals(notes3.get("body")));
 
-    // Phase 6a: billing (public catalog reachable; state uninitialized — no Stripe needed)
-    Billing billing = new Billing(url, c3c);
-    List<Object> plans = await(billing.listPlans());
-    check("billing.catalogReachable", plans != null);
-    Map<String, Object> billingState = await(billing.getState());
-    check("billing.stateUninitialized", billingState == null);
+    // Phase 6a: billing — the public catalog. A gateway without a Stripe key has no billing routes:
+    // SKIP loudly then. The meter comes with every login, with or without billing.
+    try {
+      check("billing.catalogReachable", await(new Billing(url, c3c).listPlans()) != null);
+    } catch (CodedException e) {
+      if (!"HTTP_404".equals(e.getCode())) throw e;
+      System.out.println("  SKIP billing catalog — this gateway has billing off [" + e.getCode() + "]");
+    }
+    check("quota.cameWithTheLogin", c3c.quota.get() != null && c3c.quota.get().get("storage") instanceof Map);
 
     // Phase 6a: invites — manager creates → invitee claims → manager finalizes → new member logs in
     VaultController.InviteCreated inv = await(c3c.createInvite("MEMBER", null));
@@ -273,6 +276,9 @@ public final class IntegrationRunner {
           changed.get().countDown();
         });
     Thread.sleep(1500); // upgrade + first-open catch-up settle
+    Map<String, Object> meterAtLogin = reader.quota().get();
+    await(reader.refreshQuota());
+    check("quota.readAnewOverTheSocket", reader.quota().get() != null && reader.quota().get() != meterAtLogin);
     KVContent readerNotes = await(reader.getCollection("notes"));
     Account writer = new Account(url, await(client.login(account, seed1)), false);
     KVContent writerNotes = await(writer.getCollection("notes"));
@@ -289,9 +295,12 @@ public final class IntegrationRunner {
     changed.set(new CountDownLatch(1));
     writerNotes.set("offline", "missed-frame");
     await(writerCol.flush());
+    CountDownLatch meterRead = new CountDownLatch(1);
+    reader.quota().onChange(meter -> meterRead.countDown());
     reader.connection().start(); // reopen → catch-up probe
     check("watch.reconnectCatchUpNotifies", changed.get().await(15, TimeUnit.SECONDS));
     check("watch.reconnectCatchUpMerged", "missed-frame".equals(readerNotes.get("offline")));
+    check("quota.readAnewOnReconnect", meterRead.await(15, TimeUnit.SECONDS));
 
     changed.set(new CountDownLatch(1));
     await(writer.createNewCollection("extra", "KV")); // manifest_updated

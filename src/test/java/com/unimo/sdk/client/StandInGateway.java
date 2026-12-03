@@ -21,6 +21,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class StandInGateway {
   final List<Map<String, Object>> manifests = new CopyOnWriteArrayList<>();
   final AtomicInteger reauths = new AtomicInteger();
+  /** The meter the login and reauth answers carry; null as from a gateway that could not read it. */
+  volatile Map<String, Object> quota;
+  /** Whether an upload is refused as one the plan has no room for. */
+  volatile boolean storageFull;
   private final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
   /** The status the next manifest PUT is refused with; 0 when it is taken. */
   private int nextPutRefusal;
@@ -75,15 +79,17 @@ final class StandInGateway {
       login.put("vaultEtag", "e");
       login.put("manifestVersion", version);
       login.put("authToken", "t");
+      login.put("quota", quota);
       return login;
     }
     if (path.equals("/api/auth/reauth")) {
       reauths.incrementAndGet();
       Map<String, Object> refreshed = answer(200, true);
       refreshed.put("authToken", "t2");
+      refreshed.put("quota", quota);
       return refreshed;
     }
-    if (path.startsWith("/api/storage/")) return stored(201, 1);
+    if (path.startsWith("/api/storage/")) return storageFull ? answer(402, false) : stored(201, 1);
     if (method.equals("GET")) {
       Map<String, Object> held = answer(200, true);
       held.put("accountVault", committed());

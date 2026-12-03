@@ -9,9 +9,9 @@ import java.util.concurrent.CompletableFuture;
 /**
  * Port of {@code sdk/ts/src_ts/client/Billing.ts} — the Stripe-backed subscription surface.
  * {@code listPlans} is the public catalog; the rest are bearer-authed and inherit the vault's
- * single-attempt 401→reauth retry (via {@link VaultController#invokeAuthed}). Subscription change
- * notifications arrive as {@code vault:event} frames (kind {@code subscription_changed}) once the
- * WebSocket {@code Connection} lands.
+ * single-attempt 401→reauth retry (via {@link VaultController#invokeAuthed}). The current plan, its
+ * limits and what is used of them are {@link Account#quota}, read anew when a {@code vault:event}
+ * frame of kind {@code subscription_changed} says the plan changed.
  */
 public final class Billing {
   private final String serviceUrl;
@@ -22,7 +22,8 @@ public final class Billing {
     this.vault = vault;
   }
 
-  /** Public plan catalog. */
+  /** Public plan catalog: per plan {@code id}, {@code name}, {@code interval}, {@code intervalCount}
+   *  and, while the gateway can reach Stripe, {@code amount} (minor units) and {@code currency}. */
   @SuppressWarnings("unchecked")
   public CompletableFuture<List<Object>> listPlans() {
     return ApiClient.makeRequest("GET", serviceUrl + "/api/billing/plans", null)
@@ -30,20 +31,6 @@ public final class Billing {
             b -> {
               if (!Boolean.TRUE.equals(b.get("ok"))) throw new CodedException("listPlans failed", "BILLING_FAILED");
               return (List<Object>) b.get("plans");
-            });
-  }
-
-  /** Current subscription state, or null when the vault has never subscribed. */
-  @SuppressWarnings("unchecked")
-  public CompletableFuture<Map<String, Object>> getState() {
-    return vault
-        .invokeAuthed("GET", "/api/billing/state", null)
-        .thenApply(
-            resp -> {
-              if (!resp.ok()) throw new CodedException("getState HTTP " + resp.status, "BILLING_FAILED");
-              Map<String, Object> b = resp.jsonObject();
-              if (!Boolean.TRUE.equals(b.get("ok"))) throw new CodedException("getState failed", "BILLING_FAILED");
-              return Boolean.TRUE.equals(b.get("initialized")) ? (Map<String, Object>) b.get("state") : null;
             });
   }
 

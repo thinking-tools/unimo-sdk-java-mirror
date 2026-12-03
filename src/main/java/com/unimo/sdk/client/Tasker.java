@@ -59,6 +59,8 @@ public final class Tasker {
   private final Connection connection; // null = no live watch (keepAlive=false)
   private final Map<String, VaultWatch> watches = new ConcurrentHashMap<>();
   private final Set<Consumer<String>> remoteChangeListeners = ConcurrentHashMap.newKeySet();
+  /** Run each time the gateway refuses an upload for the plan's space: the meter has moved. Wired by {@link Account}. */
+  volatile Runnable onStorageFull = () -> {};
 
   public Tasker(String serviceUrl) {
     this(serviceUrl, null);
@@ -309,8 +311,16 @@ public final class Tasker {
       throw casMismatch(expectedVersion, cur);
     }
     if (r.status == 401) throw new CodedException("Unauthorized", "UNAUTHORIZED");
+    if (r.status == 402) throw storageFull();
     if (r.status == 409) throw new CodedException("File is trashed", "TRASHED");
     throw new CodedException("head PUT failed: " + r.status, "HEAD_PUT_FAILED");
+  }
+
+  /** 402: the plan has no room for these bytes. By the status, so a gateway that still answers with
+   *  its older code reads the same. */
+  private CodedException storageFull() {
+    onStorageFull.run();
+    return new CodedException("The plan has no room for this upload", "STORAGE_FULL");
   }
 
   /**
@@ -360,6 +370,7 @@ public final class Tasker {
                         stale.set(true);
                         return;
                       }
+                      if (r.status == 402) throw storageFull();
                       if (r.status == 410) throw new CodedException("File is trashed", "TRASHED");
                       throw new CodedException("chunk PUT failed: " + r.status, "CHUNK_PUT_FAILED");
                     });
@@ -376,6 +387,7 @@ public final class Tasker {
         Map<String, Object> j = commit.jsonObject();
         return new UploadResult(((Number) j.get("version")).intValue(), (String) j.get("etag"), data.length, totalChunks);
       }
+      if (commit.status == 402) throw storageFull();
       if (commit.status != 412) throw new CodedException("head commit failed: " + commit.status, "HEAD_PUT_FAILED");
       // 412: the head moved, or the commit would not be issued probe.nextVersion → probe again
     }

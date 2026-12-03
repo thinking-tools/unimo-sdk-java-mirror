@@ -79,6 +79,9 @@ public final class VaultController {
    *  run inside the update that changed the list: they must not wait for another update of this vault. */
   public final ReactiveValue<List<CollectionController>> collections = new ReactiveValue<>(new ArrayList<>());
 
+  /** The meter as the gateway last told it (see {@link Account#quota}); null until it has. */
+  public final ReactiveValue<Map<String, Object>> quota = new ReactiveValue<>(null);
+
   private VaultController(
       String serviceUrl, String vaultId, String etag, String authToken, MemberInfoBasics activeMember) {
     this.serviceUrl = serviceUrl;
@@ -124,8 +127,19 @@ public final class VaultController {
                       (String) resp.get("authToken"),
                       member);
               vc.hold(new ManifestResult(manifest, intOr(resp.get("manifestVersion"), 1)));
+              vc.takeQuota(resp);
               return vc;
             });
+  }
+
+  /**
+   * Take the meter a gateway answer carries: a login, a reauth, a {@code quota:status} frame. An
+   * answer without one (the gateway could not read it) leaves the last.
+   */
+  @SuppressWarnings("unchecked")
+  void takeQuota(Map<String, Object> answer) {
+    Object sent = answer.get("quota");
+    if (sent instanceof Map) quota.set((Map<String, Object>) sent);
   }
 
   /** A manifest and the version the server has it under. */
@@ -480,6 +494,7 @@ public final class VaultController {
               if (outcome == ReauthOutcome.REFRESHED) {
                 // Safe: classifyReauth returns REFRESHED only when authToken is a non-empty String.
                 this.authToken = (String) parsed.get("authToken");
+                takeQuota(parsed);
               }
               if (outcome == ReauthOutcome.REVOKED) {
                 Runnable r = onRevoked;
@@ -938,7 +953,9 @@ public final class VaultController {
   }
 
   /** Create a pending invite: persist the secret into the manager area, register the server
-   *  record, and return the shareable code (hand to the invitee in person). Manager-only. */
+   *  record, and return the shareable code (hand to the invitee in person). Manager-only. A refusal
+   *  fails with the gateway's code where it gives one ({@code SEAT_REQUIRED}: an account waiting
+   *  for a free seat adds no device), else {@code HTTP_<status>}. */
   public CompletableFuture<InviteCreated> createInvite(String role, Integer ttlSeconds) {
     if (!isManagerMember) throw new CodedException("Only managers can create invites", "NOT_MANAGER");
     byte[] secret = CryptoUtils.generateRandomBytes(Consts.INVITE_SECRET_LENGTH_BYTES);
@@ -955,7 +972,7 @@ public final class VaultController {
             resp -> {
               Map<String, Object> b = resp.ok() ? resp.jsonObject() : null;
               if (b == null || !Boolean.TRUE.equals(b.get("ok"))) {
-                throw new CodedException("createInvite failed: " + resp.status, "INVITE_CREATE_FAILED");
+                throw new CodedException("createInvite failed: " + resp.status, ApiClient.errorCode(resp));
               }
               long expiresAt = b.get("expiresAt") instanceof Number ? ((Number) b.get("expiresAt")).longValue() : 0;
               return new InviteCreated(inviteId, Invites.encodeInviteCode(secret), expiresAt);
