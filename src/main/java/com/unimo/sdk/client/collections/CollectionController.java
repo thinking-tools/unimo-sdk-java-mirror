@@ -8,7 +8,10 @@ import com.unimo.sdk.crypto.CryptoUtils;
 import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -59,7 +62,9 @@ public final class CollectionController {
 
   private final String colId;
   private final String colType;
-  private final byte[] colEncKey;
+  /** Every key this collection has had, newest first: the first is the one it is saved with, and what was
+   *  not saved since a key rotation is still under an earlier one. Replaced whole, never changed. */
+  private volatile List<byte[]> keys;
   private final VaultController vault;
 
   private final Object lock = new Object();
@@ -84,12 +89,12 @@ public final class CollectionController {
       new Remote() {
         @Override
         public CompletableFuture<Tasker.DownloadResult> download() {
-          return tasker().download(vault, colId, colEncKey);
+          return tasker().download(vault, colId, keys);
         }
 
         @Override
         public CompletableFuture<Tasker.UploadResult> upload(byte[] blob, int expectedVersion) {
-          return tasker().upload(vault, colId, blob, colEncKey, expectedVersion);
+          return tasker().upload(vault, colId, blob, getEncKey(), expectedVersion);
         }
 
         @Override
@@ -102,9 +107,19 @@ public final class CollectionController {
     this.colId = colId;
     this.colType = colType;
     this.colName = colName;
-    this.colEncKey = colEncKey;
+    this.keys = Collections.singletonList(colEncKey);
     this.vault = vault;
     this.meta = meta;
+  }
+
+  /** Every key this collection has had, newest first. */
+  public List<byte[]> keys() {
+    return keys;
+  }
+
+  /** The keys the manifest lists this collection with: a key rotation gives it a new one. */
+  public void adoptKeys(List<byte[]> listed) {
+    this.keys = Collections.unmodifiableList(new ArrayList<>(listed));
   }
 
   public static CollectionController createNew(String name, String type, VaultController vault, String memberId) {
@@ -432,7 +447,7 @@ public final class CollectionController {
   }
 
   public byte[] getEncKey() {
-    return colEncKey;
+    return keys.get(0);
   }
 
   public int getVersion() {
@@ -491,7 +506,19 @@ public final class CollectionController {
 
   /** Minimal descriptor stored (encrypted) in the manifest's collections list. */
   public Map<String, Object> minimalMap() {
-    return Json.obj("colId", colId, "colType", colType, "colName", getName(), "colEncKey", Helpers.base64(colEncKey));
+    return minimalMap(keys);
+  }
+
+  /** The descriptor with {@code keys} (newest first) in place of this collection's own. */
+  public Map<String, Object> minimalMap(List<byte[]> keys) {
+    Map<String, Object> minimal =
+        Json.obj("colId", colId, "colType", colType, "colName", getName(), "colEncKey", Helpers.base64(keys.get(0)));
+    if (keys.size() > 1) {
+      List<Object> old = new ArrayList<>();
+      for (byte[] k : keys.subList(1, keys.size())) old.add(Helpers.base64(k));
+      minimal.put("colOldKeys", old);
+    }
+    return minimal;
   }
 
   private static boolean isCasError(Throwable err) {

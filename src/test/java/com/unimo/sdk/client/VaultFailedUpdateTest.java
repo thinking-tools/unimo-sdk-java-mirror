@@ -10,16 +10,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.unimo.sdk.Client;
 import com.unimo.sdk.client.Members.MemberInfoBasics;
 import com.unimo.sdk.client.collections.CollectionController;
+import com.unimo.sdk.client.collections.KVContent;
+import com.unimo.sdk.crypto.AEAD;
+import com.unimo.sdk.crypto.CodedException;
+import com.unimo.sdk.crypto.CryptoPQ;
 import com.unimo.sdk.crypto.CryptoUtils;
 import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -181,14 +188,302 @@ class VaultFailedUpdateTest {
     assertEquals(3, memberSlots(gateway.committed()).size());
   }
 
+  @Test
+  @SuppressWarnings("unchecked")
+  void aRoleAServerWritesIntoAMembersPublicSlotDoesNotReachTheKeysOfTheNextRotation() throws Exception {
+    VaultController vault = login();
+    MemberInfoBasics laptop = Members.buildMember(deviceSeed);
+    MemberInfoBasics phone = Members.buildMember(seed());
+    await(vault.addMemberByPublicKeys(
+        Helpers.base64(phone.kemKeys.publicKey), Helpers.base64(phone.dsaKeys.publicKey), "phone", Consts.ROLE_MEMBER, null));
+
+    // A manifest listing the phone as an admin, signed by a manager the device trusts (the chain refuses
+    // a manager slot the server signs with), as a faulty or taken-over manager device could.
+    Map<String, Object> forged = Json.parseObject(Json.canonical(gateway.committed()));
+    Map<String, Object> payload = StandInGateway.payload(forged);
+    payload.put("prevVersion", gateway.manifests.size());
+    for (Object slot : memberSlots(forged)) {
+      if (phone.memberId.equals(((Map<String, Object>) slot).get("memberId"))) ((Map<String, Object>) slot).put("memberRole", Consts.ROLE_ADMIN);
+    }
+    forged.put("signature", Helpers.base64(CryptoPQ.sign(laptop.dsaKeys.secretKey, Helpers.utf8(Json.canonical(payload)))));
+    gateway.manifests.add(forged);
+    assertTrue(await(vault.timeToFetchUpdate()));
+
+    await(addMember(vault, "tablet")); // rotates the vault key
+
+    assertEquals(Consts.ROLE_MEMBER, slotOf(gateway.committed(), phone).get("memberRole"));
+    byte[] root = keyOf(gateway.committed(), laptop);
+    assertTrue(Arrays.equals(CryptoUtils.hkdf384(root, Consts.CUSTOM_COLLECTION_LIST_STRING, 32), keyOf(gateway.committed(), phone)));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void aManagerSlotTheServerAddedAndSignedWithIsRefused() throws Exception {
+    VaultController vault = login();
+    MemberInfoBasics intruder = Members.buildMember(seed());
+    Map<String, Object> forged = Json.parseObject(Json.canonical(gateway.committed()));
+    Map<String, Object> payload = StandInGateway.payload(forged);
+    payload.put("prevVersion", gateway.manifests.size());
+    Map<String, Object> slot = new HashMap<>((Map<String, Object>) memberSlots(forged).get(0));
+    slot.put("memberId", intruder.memberId);
+    slot.put("memberRole", Consts.ROLE_ADMIN);
+    slot.put("memberDsaPubkey", Helpers.base64(intruder.dsaKeys.publicKey));
+    ((List<Object>) payload.get("memberSlots")).add(slot);
+    forged.put("signerId", intruder.memberId);
+    forged.put("signature", Helpers.base64(CryptoPQ.sign(intruder.dsaKeys.secretKey, Helpers.utf8(Json.canonical(payload)))));
+    gateway.manifests.add(forged);
+
+    assertThrows(ExecutionException.class, () -> await(vault.timeToFetchUpdate()));
+    assertEquals(1, vault.getManifestVersion());
+  }
+
+  @Test
+  void anOlderManifestTheServerNumbersAfterTheHeldOneIsRefused() throws Exception {
+    VaultController vault = login();
+    await(invite(vault));
+    gateway.manifests.add(gateway.manifests.get(0));
+
+    assertThrows(ExecutionException.class, () -> await(vault.timeToFetchUpdate()));
+    assertNotNull(vault.getPendingInvite(INVITE));
+  }
+
+  @Test
+  void aManifestOlderThanTheSavedOneIsRefusedAtLoginAfterARestart() throws Exception {
+    Client cached = new Client(gateway.url(), new MapStore());
+    await(invite(await(cached.login(ACCOUNT, deviceSeed))));
+    gateway.manifests.remove(gateway.manifests.size() - 1);
+
+    ExecutionException refused = assertThrows(ExecutionException.class, () -> await(cached.login(ACCOUNT, deviceSeed)));
+    assertEquals("MANIFEST_ROLLBACK", ((CodedException) refused.getCause()).getCode());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void theManifestItSavesAfterItsOwnUpdateIsTheSignedOneItSent() throws Exception {
+    MapStore store = new MapStore();
+    await(invite(await(new Client(gateway.url(), store).login(ACCOUNT, deviceSeed))));
+
+    MemberInfoBasics laptop = Members.buildMember(deviceSeed);
+    String sealed = store.get("unimo-manifest-" + laptop.memberId);
+    assertNotNull(sealed);
+    Map<String, Object> saved =
+        Json.parseObject(new String(AEAD.decrypt(CryptoUtils.hkdf384(laptop.memberSeed, "unimo-cache-v1", 32), Helpers.fromBase64(sealed)), "UTF-8"));
+    assertEquals(2, ((Number) saved.get("version")).intValue());
+    assertEquals(Json.canonical(gateway.committed()), Json.canonical((Map<String, Object>) saved.get("vault")));
+  }
+
+  @Test
+  void theLatestManifestIsTakenInOneStepWhenAManagerItTrustsSignedIt() throws Exception {
+    VaultController here = login();
+    VaultController elsewhere = login();
+    await(invite(elsewhere));
+    await(invite(elsewhere, "cdcdcdcd"));
+
+    assertTrue(await(here.timeToFetchUpdate()));
+    assertEquals(3, here.getManifestVersion());
+    assertNotNull(here.getPendingInvite("cdcdcdcd"));
+    assertEquals(0, gateway.chainFetches.get());
+  }
+
+  @Test
+  void aLoginBehindTheServerFetchesNoVersionsInBetweenWhenAManagerItTrustsSignedTheLatest() throws Exception {
+    Client cached = new Client(gateway.url(), new MapStore());
+    await(cached.login(ACCOUNT, deviceSeed));
+    VaultController elsewhere = login();
+    await(invite(elsewhere));
+    await(invite(elsewhere, "cdcdcdcd"));
+
+    assertEquals(3, await(cached.login(ACCOUNT, deviceSeed)).getManifestVersion());
+    assertEquals(0, gateway.chainFetches.get());
+  }
+
+  @Test
+  void aManagerAddedWhileItWasAwayIsLearnedOnTheWayToAManifestItSigned() throws Exception {
+    VaultController laptop = login();
+    byte[] tabletSeed = seed();
+    await(laptop.addMemberWithSeed(tabletSeed, "tablet", Consts.ROLE_MEMBER, null));
+    VaultController tablet = await(client.login(ACCOUNT, tabletSeed));
+    byte[] phoneSeed = seed();
+    await(laptop.addMemberWithSeed(phoneSeed, "phone", Consts.ROLE_ADMIN, null));
+    await(invite(await(client.login(ACCOUNT, phoneSeed))));
+
+    assertTrue(await(tablet.timeToFetchUpdate()));
+    assertEquals(4, tablet.getManifestVersion());
+    assertEquals(1, gateway.chainFetches.get()); // the phone is no manager it knew: the versions in between show who added it
+  }
+
+  @Test
+  void aManifestThatLowersTheKeyEpochIsRefusedEvenFromATrustedManager() throws Exception {
+    VaultController vault = login();
+    MemberInfoBasics laptop = Members.buildMember(deviceSeed);
+    Map<String, Object> lower = Json.parseObject(Json.canonical(gateway.committed()));
+    Map<String, Object> payload = StandInGateway.payload(lower);
+    payload.put("prevVersion", gateway.manifests.size());
+    payload.put("keyEpoch", -1);
+    lower.put("signerId", laptop.memberId);
+    lower.put("signature", Helpers.base64(CryptoPQ.sign(laptop.dsaKeys.secretKey, Helpers.utf8(Json.canonical(payload)))));
+    gateway.manifests.add(lower);
+
+    assertThrows(ExecutionException.class, () -> await(vault.timeToFetchUpdate()));
+    assertEquals(1, vault.getManifestVersion());
+  }
+
+  @Test
+  void aNotAMemberFromTheGatewayRevokesAtTokenRefreshAndAtLogin() throws Exception {
+    VaultController laptop = login();
+    byte[] phoneSeed = seed();
+    await(laptop.addMemberWithSeed(phoneSeed, "phone", Consts.ROLE_MEMBER, null));
+    Client phoneApp = new Client(gateway.url(), new MapStore());
+    VaultController phone = await(phoneApp.login(ACCOUNT, phoneSeed));
+    AtomicBoolean revoked = new AtomicBoolean();
+    phone.onRevoked = () -> revoked.set(true);
+
+    await(laptop.removeMember(Members.buildMember(phoneSeed).memberId));
+
+    assertEquals(VaultController.ReauthOutcome.REVOKED, await(phone.reauth()));
+    assertTrue(revoked.get());
+    ExecutionException refused = assertThrows(ExecutionException.class, () -> await(phoneApp.login(ACCOUNT, phoneSeed)));
+    assertEquals("MEMBER_REVOKED", ((CodedException) refused.getCause()).getCode());
+  }
+
+  @Test
+  void aNotAMemberOnADeviceWithoutASavedAccountStaysAsItIs() throws Exception {
+    VaultController laptop = login();
+    byte[] phoneSeed = seed();
+    await(laptop.addMemberWithSeed(phoneSeed, "phone", Consts.ROLE_MEMBER, null));
+    await(laptop.removeMember(Members.buildMember(phoneSeed).memberId));
+
+    Client freshApp = new Client(gateway.url(), new MapStore());
+    ExecutionException refused = assertThrows(ExecutionException.class, () -> await(freshApp.login(ACCOUNT, phoneSeed)));
+    assertEquals("NOT_A_MEMBER", ((CodedException) refused.getCause()).getCode());
+  }
+
+  @Test
+  void aKeyRotationGivesEveryCollectionANewKeyAndTheEarlierOneDoesNotOpenItsNextSave() throws Exception {
+    gateway.keepUploads = true;
+    VaultController laptop = login();
+    KVContent notes = await(laptop.createCollection("notes", Consts.COLLECTION_TYPE_KV, new Tasker(gateway.url())));
+    CollectionController collection = laptop.listCollections().get(0);
+    byte[] earlier = collection.getEncKey();
+
+    await(addMember(laptop, "phone"));
+    notes.set("k", "written after the rotation");
+    await(collection.flush());
+
+    byte[] blob = gateway.files.get("/api/storage/" + laptop.getId() + "/" + collection.getId());
+    assertThrows(CodedException.class, () -> AEAD.decrypt(earlier, blob, Helpers.utf8(Consts.AAD_BLOB)));
+  }
+
+  @Test
+  void aCollectionUnderItsEarlierKeyStillOpensNotSavedSinceOrSavedByADeviceThatMissedTheRotation() throws Exception {
+    gateway.keepUploads = true;
+    VaultController laptop = login();
+    KVContent notes = await(laptop.createCollection("notes", Consts.COLLECTION_TYPE_KV, new Tasker(gateway.url())));
+    notes.set("a", "before");
+    await(laptop.listCollections().get(0).flush());
+    VaultController behind = login();
+
+    await(addMember(laptop, "phone"));
+    assertEquals("before", loaded(login(), "a"));
+
+    KVContent stale = await(behind.listCollections().get(0).load(new Tasker(gateway.url()), false));
+    stale.set("b", "from the device behind");
+    await(behind.listCollections().get(0).flush());
+    assertEquals("from the device behind", loaded(login(), "b"));
+  }
+
+  @Test
+  void aCollectionKeepsItsKeyUntilTheRotationThatChangesItIsTaken() throws Exception {
+    gateway.keepUploads = true;
+    VaultController laptop = login();
+    await(laptop.createCollection("notes", Consts.COLLECTION_TYPE_KV, new Tasker(gateway.url())));
+    CollectionController collection = laptop.listCollections().get(0);
+    byte[] earlier = collection.getEncKey();
+    AtomicReference<byte[]> whilePut = new AtomicReference<>();
+    gateway.onNextPut = () -> whilePut.set(collection.getEncKey());
+    gateway.refuseNextPut(503);
+
+    assertThrows(ExecutionException.class, () -> await(addMember(laptop, "phone")));
+    assertTrue(Arrays.equals(earlier, whilePut.get()), "a save while the rotation was on its way used another key");
+    assertTrue(Arrays.equals(earlier, collection.getEncKey()));
+  }
+
+  @Test
+  void aCollectionUnderAnEarlierKeyIsReadWithOneDownload() throws Exception {
+    gateway.keepUploads = true;
+    VaultController laptop = login();
+    KVContent notes = await(laptop.createCollection("notes", Consts.COLLECTION_TYPE_KV, new Tasker(gateway.url())));
+    notes.set("a", "before");
+    await(laptop.listCollections().get(0).flush());
+    await(addMember(laptop, "phone"));
+    VaultController fresh = login();
+
+    int before = gateway.downloads.get();
+    assertEquals("before", loaded(fresh, "a"));
+    assertEquals(1, gateway.downloads.get() - before);
+  }
+
+  @Test
+  void anUpdateTheServerAnswersWithAVersionNotAboveItsBaseIsRefused() throws Exception {
+    VaultController vault = login();
+    gateway.answerNextPutWith = 1;
+
+    ExecutionException refused = assertThrows(ExecutionException.class, () -> await(invite(vault)));
+    assertEquals("MANIFEST_UNTRUSTED", ((CodedException) refused.getCause()).getCode());
+    assertEquals(1, vault.getManifestVersion());
+    assertEquals(null, vault.getPendingInvite(INVITE));
+  }
+
+  /** The value at {@code key} in the vault's first collection, as a fresh load reads it. */
+  private Object loaded(VaultController vault, String key) throws Exception {
+    return await(vault.listCollections().get(0).load(new Tasker(gateway.url()), false)).get(key);
+  }
+
+  /** A {@link CacheStore} in memory. */
+  private static final class MapStore extends HashMap<String, String> implements CacheStore {
+    @Override
+    public String getItem(String key) {
+      return get(key);
+    }
+
+    @Override
+    public void setItem(String key, String value) {
+      put(key, value);
+    }
+
+    @Override
+    public void removeItem(String key) {
+      remove(key);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> slotOf(Map<String, Object> manifest, MemberInfoBasics member) {
+    for (Object slot : memberSlots(manifest)) {
+      if (member.memberId.equals(((Map<String, Object>) slot).get("memberId"))) return (Map<String, Object>) slot;
+    }
+    throw new AssertionError("no slot for " + member.memberId);
+  }
+
+  /** The key `member`'s slot wraps for it. */
+  private static byte[] keyOf(Map<String, Object> manifest, MemberInfoBasics member) {
+    Map<String, Object> slot = slotOf(manifest, member);
+    byte[] shared = CryptoPQ.decapsulate(member.kemKeys, Helpers.fromBase64((String) slot.get("memberKemCiphertext")));
+    return AEAD.decrypt(shared, Helpers.fromBase64((String) slot.get("memberVaultKeyWrapped")));
+  }
+
   private VaultController login() throws Exception {
     return await(client.login(ACCOUNT, deviceSeed));
   }
 
   private static CompletableFuture<Void> invite(VaultController vault) {
+    return invite(vault, INVITE);
+  }
+
+  private static CompletableFuture<Void> invite(VaultController vault, String inviteId) {
     return vault.addPendingInvite(
         Json.obj(
-            "inviteId", INVITE,
+            "inviteId", inviteId,
             "inviteSecret", "c2VjcmV0",
             "role", Consts.ROLE_MEMBER,
             "createdAt", System.currentTimeMillis()));

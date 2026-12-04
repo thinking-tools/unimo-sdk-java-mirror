@@ -54,18 +54,16 @@ public final class Consts {
   public static final int ML_DSA_SECRET_KEY_SIZE = 4896;
   public static final int ML_DSA_PUBLIC_KEY_SIZE = 2592;
 
-  // ── cSHAKE256 personalization strings (domain separation) ──
+  // ── HKDF info strings (domain separation); byte-identical to ts-sdk's ──
   public static final String CUSTOM_KEM_STRING = "*incredibly_unique-custom_string_for_KEM&LatticeStore*";
   public static final String CUSTOM_DSA_STRING = "*incredibly_unique-custom_string_for_ML-DSA&LatticeStore*";
-  public static final String MEMBER_ID_STRING = "*incredibly_unique-custom_string_for_MEMBER_ID&LatticeStore*";
   public static final String CUSTOM_MANAGER_KEY_STRING = "*incredibly_unique-custom_string_for_MANAGER_KEY&LatticeStore*";
   public static final String CUSTOM_COLLECTION_LIST_STRING =
       "*incredibly_unique-custom_string_for_COLLECTIONS_LISTcrypt0&LatticeStore*";
 
   // ── Invites ──
-  public static final String INVITE_ID_PERSONALIZATION = "unimo-invite-id";
-  public static final String INVITE_CHANNEL_PERSONALIZATION = "unimo-invite-chan";
-  public static final String INVITE_SAS_PERSONALIZATION = "unimo-invite-sas";
+  public static final String INVITE_ID_INFO = "unimo-invite-id";
+  public static final String INVITE_CHANNEL_INFO = "unimo-invite-chan";
   public static final int INVITE_ID_LENGTH_BYTES = 16;
   public static final int INVITE_SECRET_LENGTH_BYTES = 32;
   public static final long INVITE_MAX_TTL_SECONDS = 7L * 24 * 60 * 60;
@@ -79,12 +77,20 @@ public final class Consts {
   /** Chunks of one upload or download in flight at a time. It bounds the memory a large file takes:
    *  without it every chunk is encrypted and held at once. */
   public static final int TRANSFER_CONCURRENCY = 4;
-  public static final int UPLOAD_NONCE_BYTES = 16;
-  public static final int HEAD_BLOB_SCHEMA_VERSION = 1;
+  /** Schema version of the multi-chunk file head blob: 3 = drive-core's layout with SHA-384 chunk ids. */
+  public static final int HEAD_BLOB_SCHEMA_VERSION = 3;
+  /** Associated data a file's pieces are sealed with, so none passes for another (same bytes in ts-sdk
+   *  and drive-core): a whole single-chunk file, a multi-chunk head, one chunk. */
+  public static final String AAD_BLOB = "blob";
+  public static final String AAD_HEAD = "head";
+  public static final String AAD_CHUNK = "chunk";
 
   /** API version this SDK speaks, stated on every gateway request. Bumped only by a breaking
    *  change: the gateway refuses a version it no longer serves. */
-  public static final int API_VERSION = 1;
+  public static final int API_VERSION = 2;
+  /** Crypto suite of everything this SDK signs, derives and seals (gateway: GET /api/crypto). 2 = CNSA
+   *  2.0: ML-KEM-1024, ML-DSA-87, AES-256-GCM, SHA-384, HKDF-SHA-384. Stated in every manifest. */
+  public static final int CRYPTO_SUITE = 2;
   public static final String HEADER_API_VERSION = "x-api-version";
   /** The same version on the WebSocket upgrade, whose URL carries the credentials too. */
   public static final String QUERY_API_VERSION = "api";
@@ -102,7 +108,6 @@ public final class Consts {
 
   public static final int KV_KEY_SIZE_LIMIT_BYTES = 64;
   public static final long TOKEN_EXPIRATION_MS = 1000L * 60 * 60 * 2;
-  public static final long TIMESTAMP_TOLERANCE_MS = 60 * 1000;
 
   // ── Collections ──
   /**

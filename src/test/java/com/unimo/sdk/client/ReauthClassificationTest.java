@@ -46,6 +46,7 @@ class ReauthClassificationTest {
     assertEquals(VaultController.ReauthOutcome.REJECTED, VaultController.classifyReauth(404, null), "404 vault gone");
     assertEquals(VaultController.ReauthOutcome.REJECTED, VaultController.classifyReauth(401, null), "401 invalid reauth");
     assertEquals(VaultController.ReauthOutcome.REJECTED, VaultController.classifyReauth(403, null), "403 member removed");
+    assertEquals(VaultController.ReauthOutcome.REJECTED, VaultController.classifyReauth(426, null), "426 app too old");
   }
 
   @Test

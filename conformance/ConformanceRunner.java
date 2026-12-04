@@ -15,8 +15,8 @@ import java.util.Map;
 
 /**
  * Cross-language conformance gate: loads the golden vectors emitted by
- * {@code sdk/ts/tools/gen-conformance.ts} (the real noble/WebCrypto SDK) and asserts the Java
- * port reproduces every one. Run after {@code bun run sdk/ts/tools/gen-conformance.ts}:
+ * {@code ts-sdk/tools/gen-conformance.ts} (the real noble/WebCrypto SDK) and asserts the Java
+ * port reproduces every one. Run after {@code bun tools/gen-conformance.ts} in ts-sdk:
  *
  *   javac -cp libs/bcprov-jdk18on-1.81.jar -d out $(find src/main/java -name '*.java') conformance/ConformanceRunner.java
  *   java  -cp out:libs/bcprov-jdk18on-1.81.jar conformance.ConformanceRunner conformance/vectors.json
@@ -35,18 +35,21 @@ public final class ConformanceRunner {
     fail = 0;
     Map<String, Object> v = Json.parseObject(new String(Files.readAllBytes(Paths.get(path)), "UTF-8"));
 
-    // SHA-256
-    for (Object o : list(v, "sha256")) {
+    // SHA-384, and the 32-byte names cut from it
+    for (Object o : list(v, "sha384")) {
       Map<String, Object> c = cast(o);
-      eq("sha256(" + c.get("in") + ")", str(c, "outHex"), Helpers.hex(CryptoUtils.sha256(str(c, "in"))));
+      eq("sha384(" + c.get("in") + ")", str(c, "outHex"), Helpers.hex(CryptoUtils.sha384(Helpers.utf8(str(c, "in")))));
+    }
+    for (Object o : list(v, "hashName")) {
+      Map<String, Object> c = cast(o);
+      eq("hashName(" + c.get("in") + ")", str(c, "out"), CryptoUtils.hashName(str(c, "in")));
     }
 
-    // cSHAKE256
-    for (Object o : list(v, "cshake256")) {
+    // HKDF-SHA-384
+    for (Object o : list(v, "hkdf384")) {
       Map<String, Object> c = cast(o);
-      byte[] out =
-          CryptoUtils.cShake256(Helpers.fromHex(str(c, "dataHex")), Helpers.utf8(str(c, "pers")), i(c, "dkLen"));
-      eq("cshake256[" + c.get("label") + "]", str(c, "outHex"), Helpers.hex(out));
+      byte[] out = CryptoUtils.hkdf384(Helpers.fromHex(str(c, "dataHex")), str(c, "info"), i(c, "len"));
+      eq("hkdf384[" + c.get("label") + "]", str(c, "outHex"), Helpers.hex(out));
     }
 
     // deriveSeeds
@@ -103,18 +106,10 @@ public final class ConformanceRunner {
     String rt = "round-trip ✓ üñ";
     eq("aead.randomIvRoundTrip", rt, Helpers.fromUtf8(AEAD.decrypt(rk, AEAD.encrypt(rk, Helpers.utf8(rt)))));
 
-    // Canonical JSON byte-equality + hash
+    // Canonical JSON byte-equality (the bytes every signature covers)
     for (Object o : list(v, "canonicalJson")) {
       Map<String, Object> c = cast(o);
-      String canon = Json.canonical(c.get("value"));
-      eq("canonicalJson[" + c.get("name") + "]", str(c, "canonical"), canon);
-      if (c.containsKey("sha256Hex")) {
-        eq("canonicalJson[" + c.get("name") + "].sha256", str(c, "sha256Hex"), Helpers.hex(CryptoUtils.sha256(canon)));
-        eq(
-            "canonicalJson[" + c.get("name") + "].payloadHash",
-            str(c, "payloadHashB64"),
-            Helpers.base64(CryptoUtils.sha256(canon)));
-      }
+      eq("canonicalJson[" + c.get("name") + "]", str(c, "canonical"), Json.canonical(c.get("value")));
     }
 
     // AEAD: decrypt a TS ciphertext + reproduce a fixed-IV ciphertext byte-for-byte
@@ -124,15 +119,30 @@ public final class ConformanceRunner {
         "aead.decryptTsCipher",
         str(ae, "plaintextUtf8"),
         Helpers.fromUtf8(AEAD.decrypt(aeKey, Helpers.fromBase64(str(ae, "tsCipherB64")))));
-    byte[] fixed = AEAD.encrypt(aeKey, Helpers.utf8(str(ae, "plaintextUtf8")), Helpers.fromHex(str(ae, "fixedIvHex")));
-    eq("aead.fixedIvEncrypt", str(ae, "fixedRefB64"), Helpers.base64(fixed));
+    byte[] aePlain = Helpers.utf8(str(ae, "plaintextUtf8"));
+    byte[] fixedIv = Helpers.fromHex(str(ae, "fixedIvHex"));
+    eq("aead.fixedIvEncrypt", str(ae, "fixedRefB64"), Helpers.base64(AEAD.encryptWithIv(aeKey, aePlain, fixedIv, null)));
+    for (Map.Entry<String, Object> e : map(ae, "fixedAad").entrySet()) {
+      byte[] withAad = AEAD.encryptWithIv(aeKey, aePlain, fixedIv, Helpers.utf8(e.getKey()));
+      eq("aead.fixedAad[" + e.getKey() + "]", (String) e.getValue(), Helpers.base64(withAad));
+    }
 
-    // deriveChunkId
-    Map<String, Object> dc = map(v, "deriveChunkId");
-    eq(
-        "deriveChunkId",
-        str(dc, "chunkId"),
-        Helpers.deriveChunkId(str(dc, "fileId"), Helpers.fromHex(str(dc, "uploadNonceHex")), i(dc, "chunkIndex")));
+    // A multi-chunk file in drive-core's layout: open the head, check each chunk's id, join them
+    Map<String, Object> hf = map(v, "headFile");
+    byte[] fileKey = Helpers.fromHex(str(hf, "keyHex"));
+    Map<String, Object> head =
+        Json.parseObject(Helpers.fromUtf8(AEAD.decrypt(fileKey, Helpers.fromBase64(str(hf, "sealedHeadB64")), Helpers.utf8("head"))));
+    List<Object> ids = list(head, "chunks");
+    List<Object> sealedChunks = list(hf, "sealedChunksB64");
+    StringBuilder joined = new StringBuilder();
+    for (int n = 0; n < sealedChunks.size(); n++) {
+      byte[] sealed = Helpers.fromBase64((String) sealedChunks.get(n));
+      eq("headFile.chunkId[" + n + "]", (String) ids.get(n), CryptoUtils.hashName(sealed));
+      joined.append(Helpers.fromUtf8(AEAD.decrypt(fileKey, sealed, Helpers.utf8("chunk"))));
+    }
+    eq("headFile.v", "3", String.valueOf(i(head, "v")));
+    eq("headFile.plaintext", str(hf, "plaintextUtf8"), joined.toString());
+    eq("headFile.size", String.valueOf(joined.length()), String.valueOf(i(head, "size")));
 
     // ── Phase 2: identity ──
 
@@ -152,6 +162,7 @@ public final class ConformanceRunner {
         Members.decryptMemberList(str(ml, "encryptedB64"), Members.getManagerKey(Helpers.fromHex(str(ml, "masterKeyHex"))));
     eq("memberList.firstId", str(ml, "firstMemberId"), (String) members.get(0).get("memberId"));
     eq("memberList.firstName", str(ml, "firstMemberName"), (String) members.get(0).get("memberName"));
+    eq("memberList.firstRole", str(ml, "firstMemberRole"), (String) members.get(0).get("memberRole"));
 
     // managerOnlyArea decrypt
     Map<String, Object> ma = map(v, "managerArea");
@@ -161,9 +172,10 @@ public final class ConformanceRunner {
     eq("managerArea.v", "1", String.valueOf(((Number) area.get("v")).intValue()));
     eq("managerArea.accountSeed", str(ma, "accountSeedB64"), (String) area.get("accountSeed"));
 
-    // Full manifest validation (hash + manager-signer ML-DSA signature) + tamper rejection
+    // Full manifest validation (suite + manager-signer ML-DSA signature) + tamper rejection
     bool("manifest.valid", Validators.isValidVaultManifest(map(v, "manifestValid"), "a"));
     bool("manifest.tamperRejected", !Validators.isValidVaultManifest(map(v, "manifestTampered"), "a"));
+    bool("manifest.update", Validators.isValidVaultManifest(map(v, "manifestUpdate"), "a"));
 
     // ── Phase 5: collections (KV serialize + collection blob LE-uint32 header) ──
     Map<String, Object> kvv = map(v, "kv");

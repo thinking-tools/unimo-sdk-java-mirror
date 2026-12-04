@@ -10,7 +10,7 @@ import java.util.Map;
  * Dependency-free JSON: a minimal recursive-descent parser plus a <em>canonical</em>
  * serializer that reproduces {@code JSON.stringify(_canonicalize(x))} from
  * {@code shared/Helpers.ts} byte-for-byte (recursive key sort, compact, ECMAScript string
- * escaping). The canonical form is what gets SHA-256'd and ML-DSA-signed, so it must match
+ * escaping). The canonical form is what gets ML-DSA-signed, so it must match
  * the TS SDK exactly.
  *
  * <p>Value model: object = {@link LinkedHashMap}, array = {@link List}, plus String, Long

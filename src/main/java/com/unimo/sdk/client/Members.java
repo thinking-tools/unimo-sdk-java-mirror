@@ -79,6 +79,7 @@ public final class Members {
     Map<String, Object> detail =
         Json.obj(
             "memberId", m.memberId,
+            "memberRole", role, // a key rotation wraps keys for this role: the slot's own is public
             "memberName", name,
             "memberKemPubkey", Helpers.base64(m.kemKeys.publicKey),
             "memberAddedBy", m.memberId,
@@ -86,14 +87,14 @@ public final class Members {
     return new MemberCredentials(slot, detail, m);
   }
 
-  /** Manager root key for the manager-only area + member list (cSHAKE of the master key). */
+  /** Manager root key for the manager-only area + member list (HKDF of the master key). */
   public static byte[] getManagerKey(byte[] masterKeyRaw) {
-    return CryptoUtils.cShake256(masterKeyRaw, Consts.CUSTOM_MANAGER_KEY_STRING, Consts.DEFAULT_AEAD_KEY_LENGTH_BYTES);
+    return CryptoUtils.hkdf384(masterKeyRaw, Consts.CUSTOM_MANAGER_KEY_STRING, Consts.DEFAULT_AEAD_KEY_LENGTH_BYTES);
   }
 
-  /** Collections-list key (cSHAKE of the master key). */
+  /** Collections-list key (HKDF of the master key). */
   public static byte[] getCollectionsKey(byte[] masterKeyRaw) {
-    return CryptoUtils.cShake256(
+    return CryptoUtils.hkdf384(
         masterKeyRaw, Consts.CUSTOM_COLLECTION_LIST_STRING, Consts.DEFAULT_AEAD_KEY_LENGTH_BYTES);
   }
 

@@ -5,18 +5,20 @@ import com.unimo.sdk.shared.Helpers;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
-import org.bouncycastle.crypto.digests.CSHAKEDigest;
+import java.util.Arrays;
+import org.bouncycastle.crypto.digests.SHA384Digest;
+import org.bouncycastle.crypto.generators.HKDFBytesGenerator;
+import org.bouncycastle.crypto.params.HKDFParameters;
 
 /**
- * Port of {@code sdk/ts/src_ts/crypto/CryptoUtils.ts}. SHA-256 via the JDK; cSHAKE256 and the
- * seed/key/memberId derivations via BouncyCastle (no native cSHAKE exists in the JDK or
- * Android). All outputs must match the noble/WebCrypto originals byte-for-byte.
+ * Port of {@code ts-sdk/src_ts/crypto/CryptoUtils.ts}. SHA-384 via the JDK; HKDF-SHA-384 and the
+ * seed/key/memberId derivations via BouncyCastle. All outputs must match the noble originals
+ * byte-for-byte.
  */
 public final class CryptoUtils {
   private CryptoUtils() {}
 
   private static final SecureRandom RNG = new SecureRandom();
-  private static final byte[] EMPTY = new byte[0];
 
   public static byte[] generateRandomBytes(int length) {
     if (length <= 0) throw new CodedException("Length must be a positive integer", "INVALID_LENGTH");
@@ -29,33 +31,30 @@ public final class CryptoUtils {
     return generateRandomBytes(32);
   }
 
-  public static byte[] sha256(byte[] data) {
+  public static byte[] sha384(byte[] data) {
     try {
-      return MessageDigest.getInstance("SHA-256").digest(data);
+      return MessageDigest.getInstance("SHA-384").digest(data);
     } catch (NoSuchAlgorithmException e) {
-      throw new CodedException("SHA-256 unavailable", "NO_SHA256", e);
+      throw new CodedException("SHA-384 unavailable", "NO_SHA384", e);
     }
   }
 
-  public static byte[] sha256(String data) {
-    return sha256(Helpers.utf8(data));
-  }
-
-  /**
-   * cSHAKE256 with empty function-name N and customization S = {@code personalization}
-   * (NIST SP 800-185). Mirrors {@code letscShake256}.
-   */
-  public static byte[] cShake256(byte[] data, byte[] personalization, int outputLength) {
-    if (outputLength <= 0) throw new CodedException("Output length must be positive", "INVALID_OUTPUT_LENGTH");
-    CSHAKEDigest d = new CSHAKEDigest(256, EMPTY, personalization);
-    d.update(data, 0, data.length);
-    byte[] out = new byte[outputLength];
-    d.doFinal(out, 0, outputLength);
+  /** HKDF-SHA-384 without a salt (RFC 5869 then uses zeros): every key put in is already uniformly random. */
+  public static byte[] hkdf384(byte[] ikm, String info, int length) {
+    HKDFBytesGenerator g = new HKDFBytesGenerator(new SHA384Digest());
+    g.init(new HKDFParameters(ikm, null, Helpers.utf8(info)));
+    byte[] out = new byte[length];
+    g.generateBytes(out, 0, length);
     return out;
   }
 
-  public static byte[] cShake256(byte[] data, String personalization, int outputLength) {
-    return cShake256(data, Helpers.utf8(personalization), outputLength);
+  /** A name for {@code data}: the first 32 bytes of its SHA-384 as hex, the 64-hex form every id and key takes. */
+  public static String hashName(byte[] data) {
+    return Helpers.hex(Arrays.copyOf(sha384(data), 32));
+  }
+
+  public static String hashName(String data) {
+    return hashName(Helpers.utf8(data));
   }
 
   public static final class Seeds {
@@ -70,17 +69,17 @@ public final class CryptoUtils {
 
   public static Seeds deriveSeeds(byte[] masterSeed) {
     return new Seeds(
-        cShake256(masterSeed, Consts.CUSTOM_KEM_STRING, Consts.KEM_KEY_LENGTH_BYTES),
-        cShake256(masterSeed, Consts.CUSTOM_DSA_STRING, Consts.DSA_KEY_LENGTH_BYTES));
+        hkdf384(masterSeed, Consts.CUSTOM_KEM_STRING, Consts.KEM_KEY_LENGTH_BYTES),
+        hkdf384(masterSeed, Consts.CUSTOM_DSA_STRING, Consts.DSA_KEY_LENGTH_BYTES));
   }
 
   public static byte[] deriveKeyForRole(String role, byte[] rootKey) {
     return Consts.isManagerRole(role)
         ? rootKey
-        : cShake256(rootKey, Consts.CUSTOM_COLLECTION_LIST_STRING, Consts.DEFAULT_AEAD_KEY_LENGTH_BYTES);
+        : hkdf384(rootKey, Consts.CUSTOM_COLLECTION_LIST_STRING, Consts.DEFAULT_AEAD_KEY_LENGTH_BYTES);
   }
 
   public static String getMemberIdFromPubkey(byte[] dsaPublicKey) {
-    return Helpers.hex(cShake256(dsaPublicKey, Consts.MEMBER_ID_STRING, 32));
+    return hashName(dsaPublicKey);
   }
 }

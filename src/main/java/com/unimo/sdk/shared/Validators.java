@@ -1,7 +1,6 @@
 package com.unimo.sdk.shared;
 
 import com.unimo.sdk.crypto.CryptoPQ;
-import com.unimo.sdk.crypto.CryptoUtils;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -12,9 +11,9 @@ import java.util.regex.Pattern;
 
 /**
  * Port of the client-relevant validators in {@code sdk/ts/src_ts/shared/Validators.ts}. The
- * security-critical path is {@link #isValidVaultManifest}: re-canonicalize the manifest payload,
- * SHA-256 it, compare to {@code payloadHash}, and ML-DSA-verify the signature against a manager
- * signer slot — exactly the gate the TS SDK runs on the manifest the server returns at login.
+ * security-critical path is {@link #isValidVaultManifest}: re-canonicalize the manifest payload and
+ * ML-DSA-verify the signature over its bytes against a manager signer slot — exactly the gate the TS
+ * SDK runs on the manifest the server returns at login.
  */
 public final class Validators {
   private Validators() {}
@@ -105,36 +104,82 @@ public final class Validators {
   }
 
   /**
-   * Verify an ML-DSA signature over a base64 message (the {@code payloadHash} = base64 of the
-   * 32-byte SHA-256 digest). Mirrors TS {@code isValidSignature}: decode the base64 to the raw
-   * digest bytes and verify against the slot's DSA public key. Throws on malformed inputs.
+   * Verify an ML-DSA signature over {@code message} (a payload's canonical bytes) against the slot's
+   * DSA public key. Mirrors TS {@code isValidSignature}. Throws on malformed inputs.
    */
-  public static boolean isValidSignature(String messageB64, String signatureB64, Map<String, Object> memberSlot) {
-    if (isBlank(messageB64) || isBlank(signatureB64) || memberSlot == null) {
+  public static boolean isValidSignature(byte[] message, String signatureB64, Map<String, Object> memberSlot) {
+    if (message == null || isBlank(signatureB64) || memberSlot == null) {
       throw new IllegalArgumentException("Missing or malformed signature components");
     }
     byte[] sig = Helpers.fromBase64(signatureB64);
     if (sig.length != Consts.ML_DSA_SIGNATURE_SIZE) throw new IllegalArgumentException("Invalid signature length");
     byte[] pub = Helpers.fromBase64((String) memberSlot.get("memberDsaPubkey"));
     if (pub.length != Consts.ML_DSA_PUBLIC_KEY_SIZE) throw new IllegalArgumentException("Invalid member public key length");
-    byte[] digest = Helpers.fromBase64(messageB64);
-    return CryptoPQ.verifySignature(pub, digest, sig);
+    return CryptoPQ.verifySignature(pub, message, sig);
   }
 
   /**
-   * Full manifest validation: structure → manager signer → expected type → hash match →
-   * signature. Returns false on any failure.
+   * Full manifest validation: structure → suite → manager signer → expected type → signature.
+   * Returns false on any failure.
    */
   @SuppressWarnings("unchecked")
   public static boolean isValidVaultManifest(Map<String, Object> manifest, String expectedType) {
+    if (!isWellFormed(manifest, expectedType)) return false;
+    Map<String, Object> payload = (Map<String, Object>) manifest.get("payload");
+    Map<String, Object> signer =
+        getMemberFromMemberSlots((List<Object>) payload.get("memberSlots"), (String) manifest.get("signerId"));
+    if (signer == null) return false;
+    String signerRole = (String) signer.get("memberRole");
+    if (!Consts.ROLE_OWNER.equals(signerRole) && !Consts.ROLE_ADMIN.equals(signerRole)) return false;
+
+    return isValidSignature(Helpers.utf8(Json.canonical(payload)), (String) manifest.get("signature"), signer);
+  }
+
+  /**
+   * Whether {@code next}, held under {@code nextVersion}, may follow {@code trusted}, held under
+   * {@code trustedVersion}: a manager of the manifest the device already trusts signed it, as one built on
+   * {@code trusted} or on a later version. The signer's key is taken from {@code trusted}. The versions in
+   * between need no look: a trusted manager signed the whole state. Both versions must rise: the signed one
+   * stops an older manifest coming back, the server's number keeps the chain going forward.
+   */
+  @SuppressWarnings("unchecked")
+  public static boolean follows(Map<String, Object> trusted, int trustedVersion, Map<String, Object> next, int nextVersion) {
+    Map<String, Object> was = (Map<String, Object>) trusted.get("payload");
+    if (!isWellFormed(next, (String) was.get("type"))) return false;
+    Map<String, Object> now = (Map<String, Object>) next.get("payload");
+    Object epoch = now.get("keyEpoch");
+    if (!was.get("id").equals(now.get("id"))
+        || ((Number) now.get("prevVersion")).longValue() < trustedVersion
+        || nextVersion <= trustedVersion
+        || !isWhole(epoch)
+        || ((Number) epoch).longValue() < ((Number) was.get("keyEpoch")).longValue()) {
+      return false;
+    }
+    Map<String, Object> signer =
+        getMemberFromMemberSlots((List<Object>) was.get("memberSlots"), (String) next.get("signerId"));
+    if (signer == null
+        || !Consts.STATUS_ACTIVE.equals(signer.get("memberStatus"))
+        || !Consts.isManagerRole((String) signer.get("memberRole"))) {
+      return false;
+    }
+    return isValidSignature(Helpers.utf8(Json.canonical(now)), (String) next.get("signature"), signer);
+  }
+
+  /** Every field present, the suite, a whole prevVersion, the id, the name, the slots and the type. */
+  @SuppressWarnings("unchecked")
+  private static boolean isWellFormed(Map<String, Object> manifest, String expectedType) {
     if (manifest == null) return false;
-    if (!hasKeys(manifest, "payload", "payloadHash", "signerId", "signature")) return false;
+    if (!hasKeys(manifest, "payload", "signerId", "signature")) return false;
     Map<String, Object> payload = (Map<String, Object>) manifest.get("payload");
     if (payload == null
-        || !hasKeys(payload, "version", "name", "type", "id", "dsaPubkey", "kemPubkey", "memberSlots",
+        || !hasKeys(payload, "suite", "prevVersion", "name", "type", "id", "dsaPubkey", "kemPubkey", "memberSlots",
             "managerOnlyMemberList", "managerOnlyArea", "keyEpoch", "createdAt", "updatedAt")) {
       return false;
     }
+    Object suite = payload.get("suite");
+    Object prevVersion = payload.get("prevVersion");
+    if (!isWhole(suite) || ((Number) suite).longValue() != Consts.CRYPTO_SUITE) return false;
+    if (!isWhole(prevVersion) || ((Number) prevVersion).longValue() < 0) return false;
     String type = (String) payload.get("type");
     String name = (String) payload.get("name");
     String id = (String) payload.get("id");
@@ -142,19 +187,12 @@ public final class Validators {
     boolean nameOk = Consts.VAULT_TYPE_ACCOUNT.equals(type) ? validateAccountName(name) : validateVaultName(name);
     if (!nameOk) return false;
 
-    List<Object> slots = (List<Object>) payload.get("memberSlots");
-    if (!validMemberSlots(slots)) return false;
-    if (!expectedType.equals(type)) return false;
+    return validMemberSlots((List<Object>) payload.get("memberSlots")) && expectedType.equals(type);
+  }
 
-    String signerId = (String) manifest.get("signerId");
-    Map<String, Object> signer = getMemberFromMemberSlots(slots, signerId);
-    if (signer == null) return false;
-    String signerRole = (String) signer.get("memberRole");
-    if (!Consts.ROLE_OWNER.equals(signerRole) && !Consts.ROLE_ADMIN.equals(signerRole)) return false;
-
-    String calculatedHash = Helpers.base64(CryptoUtils.sha256(Helpers.utf8(Json.canonical(payload))));
-    if (!calculatedHash.equals(manifest.get("payloadHash"))) return false;
-    return isValidSignature((String) manifest.get("payloadHash"), (String) manifest.get("signature"), signer);
+  /** An integer as {@link Json} parses one (Long) or a payload built here holds it (Integer). */
+  private static boolean isWhole(Object o) {
+    return o instanceof Long || o instanceof Integer;
   }
 
   private static final String[] SLOT_REQUIRED = {

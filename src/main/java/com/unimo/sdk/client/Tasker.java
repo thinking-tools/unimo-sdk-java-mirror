@@ -159,7 +159,24 @@ public final class Tasker {
   }
 
   public CompletableFuture<DownloadResult> download(VaultController v, String fileId, byte[] encKey) {
-    return CompletableFuture.supplyAsync(() -> doDownload(v, fileId, encKey), POOL);
+    return download(v, fileId, Collections.singletonList(encKey));
+  }
+
+  /** With several keys, newest first: the file is opened with the first that opens it (a collection not
+   *  saved since a key rotation is under an earlier one). */
+  public CompletableFuture<DownloadResult> download(VaultController v, String fileId, List<byte[]> keys) {
+    return CompletableFuture.supplyAsync(() -> doDownload(v, fileId, keys), POOL);
+  }
+
+  /** {@code sealed} opened with the first of {@code keys} that opens it, as {key, plain}; the last one's failure otherwise. */
+  private static byte[][] openWithAny(List<byte[]> keys, byte[] sealed, byte[] aad) {
+    for (int i = 0; ; i++) {
+      try {
+        return new byte[][] {keys.get(i), AEAD.decrypt(keys.get(i), sealed, aad)};
+      } catch (CodedException wrongKey) {
+        if (i == keys.size() - 1) throw wrongKey;
+      }
+    }
   }
 
   /** Current server version of {@code fileId} via a body-less HEAD ({@code 0} when it has none). */
@@ -291,9 +308,14 @@ public final class Tasker {
 
   // ── upload paths ──
 
+  /** Associated data per sealed piece (see {@link Consts#AAD_BLOB}): none passes for another. */
+  private static final byte[] BLOB = Helpers.utf8(Consts.AAD_BLOB);
+  private static final byte[] HEAD = Helpers.utf8(Consts.AAD_HEAD);
+  private static final byte[] CHUNK = Helpers.utf8(Consts.AAD_CHUNK);
+
   private UploadResult singleChunkUpload(
       VaultController v, String fileId, byte[] data, byte[] encKey, Integer expectedVersion) {
-    byte[] ciphertext = AEAD.encrypt(encKey, data);
+    byte[] ciphertext = AEAD.encrypt(encKey, data, BLOB);
     ApiClient.ApiResponse r = commit(v, fileId, ciphertext, singleChunkCommitHeaders(expectedVersion));
     if (r.status == 201) {
       Map<String, Object> j = r.jsonObject();
@@ -350,7 +372,7 @@ public final class Tasker {
       if (expectedVersion != null && expectedVersion.intValue() != probe.head) {
         throw casMismatch(expectedVersion, probe.head);
       }
-      byte[] uploadNonce = CryptoUtils.generateRandomBytes(Consts.UPLOAD_NONCE_BYTES);
+      String[] chunkIds = new String[totalChunks];
 
       // No chunk is encrypted before its turn, and none is started after a refused one.
       AtomicBoolean stale = new AtomicBoolean(false);
@@ -359,8 +381,10 @@ public final class Tasker {
           i -> {
             int start = i * Consts.CHUNK_SIZE;
             int end = Math.min(start + Consts.CHUNK_SIZE, data.length);
-            byte[] ct = AEAD.encrypt(encKey, Arrays.copyOfRange(data, start, end));
-            String chunkId = Helpers.deriveChunkId(fileId, uploadNonce, i);
+            byte[] ct = AEAD.encrypt(encKey, Arrays.copyOfRange(data, start, end), CHUNK);
+            // A random IV makes every sealed chunk unique, so its content name never collides with another.
+            String chunkId = CryptoUtils.hashName(ct);
+            chunkIds[i] = chunkId;
             String url = chunkUrl(v, fileId, probe.nextVersion, chunkId);
             return authedSend(v, "PUT", url, ct, Collections.emptyMap())
                 .thenAccept(
@@ -378,9 +402,10 @@ public final class Tasker {
           stale::get);
       if (stale.get()) continue; // no commit can be issued that version any more — probe again
 
+      // drive-core's layout: the chunk ids in order, each the SHA-384 name of its sealed bytes.
       Map<String, Object> headBlob =
-          Json.obj("v", Consts.HEAD_BLOB_SCHEMA_VERSION, "nonce", Helpers.hex(uploadNonce), "count", totalChunks, "size", data.length);
-      byte[] headCiphertext = AEAD.encrypt(encKey, Helpers.utf8(Json.canonical(headBlob)));
+          Json.obj("v", Consts.HEAD_BLOB_SCHEMA_VERSION, "size", data.length, "chunks", Arrays.asList(chunkIds));
+      byte[] headCiphertext = AEAD.encrypt(encKey, Helpers.utf8(Json.canonical(headBlob)), HEAD);
       ApiClient.ApiResponse commit =
           commit(v, fileId, headCiphertext, multiChunkCommitHeaders(totalChunks, probe));
       if (commit.status == 201) {
@@ -396,7 +421,7 @@ public final class Tasker {
 
   // ── download ──
 
-  private DownloadResult doDownload(VaultController v, String fileId, byte[] encKey) {
+  private DownloadResult doDownload(VaultController v, String fileId, List<byte[]> keys) {
     ApiClient.ApiResponse head = headSend(v, "GET", fileId, null, Collections.emptyMap());
     if (head.status == 404) throw new CodedException("Not found", "NOT_FOUND");
     if (head.status == 410) throw new CodedException("File is trashed", "TRASHED");
@@ -407,27 +432,41 @@ public final class Tasker {
     String etag = head.header("etag");
 
     if (chunkCount == 0) {
-      return new DownloadResult(etag, AEAD.decrypt(encKey, head.body), version);
+      return new DownloadResult(etag, openWithAny(keys, head.body, BLOB)[1], version);
     }
 
-    Map<String, Object> manifest = Json.parseObject(Helpers.fromUtf8(AEAD.decrypt(encKey, head.body)));
-    byte[] uploadNonce = Helpers.fromHex((String) manifest.get("nonce"));
-    int count = ((Number) manifest.get("count")).intValue();
+    byte[][] opened = openWithAny(keys, head.body, HEAD);
+    byte[] encKey = opened[0];
+    Map<String, Object> manifest = Json.parseObject(Helpers.fromUtf8(opened[1]));
+    Object v3 = manifest.get("v");
+    Object listed = manifest.get("chunks");
+    if (!(v3 instanceof Number) || ((Number) v3).intValue() != Consts.HEAD_BLOB_SCHEMA_VERSION || !(listed instanceof List)) {
+      throw new CodedException("Head format " + v3 + " is not one this version reads", "HEAD_FORMAT");
+    }
+    @SuppressWarnings("unchecked")
+    List<String> chunkIds = (List<String>) listed;
 
     List<byte[]> chunks =
         inTurns(
-            count,
+            chunkIds.size(),
             i -> {
-              String chunkId = Helpers.deriveChunkId(fileId, uploadNonce, i);
+              String chunkId = chunkIds.get(i);
               return authedSend(v, "GET", chunkUrl(v, fileId, version, chunkId), null, Collections.emptyMap())
                   .thenApply(
                       r -> {
                         if (!r.ok()) throw new CodedException("chunk GET failed: " + r.status, "CHUNK_GET_FAILED");
-                        return AEAD.decrypt(encKey, r.body);
+                        if (!CryptoUtils.hashName(r.body).equals(chunkId)) {
+                          throw new CodedException("Chunk " + i + " is not the one the head names", "CHUNK_MISMATCH");
+                        }
+                        return AEAD.decrypt(encKey, r.body, CHUNK);
                       });
             },
             () -> false);
-    return new DownloadResult(etag, Helpers.concat(chunks.toArray(new byte[0][])), version);
+    byte[] whole = Helpers.concat(chunks.toArray(new byte[0][]));
+    if (whole.length != ((Number) manifest.get("size")).longValue()) {
+      throw new CodedException("File size differs from its head", "CHUNK_MISMATCH");
+    }
+    return new DownloadResult(etag, whole, version);
   }
 
   /**

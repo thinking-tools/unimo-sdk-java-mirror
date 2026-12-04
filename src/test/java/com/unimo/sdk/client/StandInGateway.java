@@ -1,14 +1,17 @@
 package com.unimo.sdk.client;
 
 import com.sun.net.httpserver.HttpServer;
+import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -25,7 +28,20 @@ final class StandInGateway {
   volatile Map<String, Object> quota;
   /** Whether an upload is refused as one the plan has no room for. */
   volatile boolean storageFull;
+  /** Whether a one-piece upload is kept, to be downloaded again. */
+  volatile boolean keepUploads;
+  /** Downloads of kept files answered. */
+  final AtomicInteger downloads = new AtomicInteger();
+  /** Requests for the manifests in between ({@code ?after=}). */
+  final AtomicInteger chainFetches = new AtomicInteger();
+  /** Run when the next manifest PUT arrives, before it is answered. */
+  volatile Runnable onNextPut;
+  /** When not 0: the next manifest PUT is answered as taken under this version, and not kept. */
+  volatile int answerNextPutWith;
   private final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+  /** Bytes a download is answered with, by path under /api/storage/; a file's head path also has its chunk count. */
+  final Map<String, byte[]> files = new ConcurrentHashMap<>();
+  final Map<String, Integer> chunkCounts = new ConcurrentHashMap<>();
   /** The status the next manifest PUT is refused with; 0 when it is taken. */
   private int nextPutRefusal;
 
@@ -33,8 +49,24 @@ final class StandInGateway {
     server.createContext(
         "/",
         exchange -> {
-          String body = new String(readAll(exchange.getRequestBody()), "UTF-8");
-          Map<String, Object> answer = answer(exchange.getRequestMethod(), exchange.getRequestURI().getPath(), body);
+          byte[] file = "GET".equals(exchange.getRequestMethod()) ? files.get(exchange.getRequestURI().getPath()) : null;
+          if (file != null) {
+            downloads.incrementAndGet();
+            exchange.getResponseHeaders().set(Consts.HEADER_STORAGE_VERSION, "1");
+            exchange.getResponseHeaders().set(Consts.HEADER_CHUNK_COUNT, String.valueOf(chunkCounts.getOrDefault(exchange.getRequestURI().getPath(), 0)));
+            exchange.getResponseHeaders().set("etag", "e");
+            exchange.sendResponseHeaders(200, file.length);
+            exchange.getResponseBody().write(file);
+            exchange.close();
+            return;
+          }
+          byte[] raw = readAll(exchange.getRequestBody());
+          if (keepUploads && "PUT".equals(exchange.getRequestMethod()) && exchange.getRequestURI().getPath().startsWith("/api/storage/")) {
+            files.put(exchange.getRequestURI().getPath(), raw); // served back by the GET above
+          }
+          String body = new String(raw, "UTF-8");
+          Map<String, Object> answer =
+              answer(exchange.getRequestMethod(), exchange.getRequestURI().getPath(), exchange.getRequestURI().getQuery(), body);
           byte[] reply = Helpers.utf8(Json.canonical(answer));
           exchange.sendResponseHeaders(((Number) answer.get("statusCode")).intValue(), reply.length);
           exchange.getResponseBody().write(reply);
@@ -67,11 +99,15 @@ final class StandInGateway {
     return manifests.get(manifests.size() - 1);
   }
 
-  private synchronized Map<String, Object> answer(String method, String path, String body) {
+  private synchronized Map<String, Object> answer(String method, String path, String query, String body) {
     int version = manifests.size();
     if (path.equals("/api/auth/register")) {
       manifests.add(Json.parseObject(body));
       return answer(200, true);
+    }
+    if (path.equals("/api/auth/login") || path.equals("/api/auth/reauth")) {
+      Map<String, Object> refused = removal(Json.parseObject(body));
+      if (refused != null) return refused;
     }
     if (path.equals("/api/auth/login")) {
       Map<String, Object> login = answer(200, true);
@@ -91,10 +127,24 @@ final class StandInGateway {
     }
     if (path.startsWith("/api/storage/")) return storageFull ? answer(402, false) : stored(201, 1);
     if (method.equals("GET")) {
+      // Version n is manifests[n - 1]. Without `after`: the latest only.
       Map<String, Object> held = answer(200, true);
-      held.put("accountVault", committed());
       held.put("version", version);
+      boolean asked = query != null && query.startsWith("after=");
+      if (asked) chainFetches.incrementAndGet();
+      int after = asked ? Integer.parseInt(query.substring(6)) : version - 1;
+      List<Object> chain = new ArrayList<>();
+      for (int v = after + 1; v <= version; v++) chain.add(Json.obj("accountVault", manifests.get(v - 1), "version", v));
+      held.put("manifests", chain);
       return held;
+    }
+    Runnable arriving = onNextPut;
+    onNextPut = null;
+    if (arriving != null) arriving.run();
+    if (answerNextPutWith != 0) {
+      int lied = answerNextPutWith;
+      answerNextPutWith = 0;
+      return stored(200, lied);
     }
     if (nextPutRefusal != 0) {
       Map<String, Object> refused = answer(nextPutRefusal, false);
@@ -103,7 +153,9 @@ final class StandInGateway {
     }
     Map<String, Object> update = Json.parseObject(body);
     if (keyEpoch(update) < keyEpoch(committed())) return answer(400, false);
-    if (((Number) update.remove("prevVersion")).intValue() != version) {
+    @SuppressWarnings("unchecked")
+    Map<String, Object> payload = (Map<String, Object>) update.get("payload");
+    if (((Number) payload.get("prevVersion")).intValue() != version) {
       Map<String, Object> behind = answer(412, false);
       behind.put("code", "VERSION_MISMATCH");
       behind.put("currentVersion", version);
@@ -111,6 +163,24 @@ final class StandInGateway {
     }
     manifests.add(update);
     return stored(200, version + 1);
+  }
+
+  /** A bare NOT_A_MEMBER for a member the head does not list, as the gateway answers it; null for a member it lists. */
+  @SuppressWarnings("unchecked")
+  private Map<String, Object> removal(Map<String, Object> request) {
+    String memberId = (String) ((Map<String, Object>) request.get("payload")).get("memberId");
+    if (listed(committed(), memberId)) return null;
+    Map<String, Object> refused = answer(401, false);
+    refused.put("code", "NOT_A_MEMBER");
+    return refused;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static boolean listed(Map<String, Object> manifest, String memberId) {
+    for (Object slot : (List<Object>) payload(manifest).get("memberSlots")) {
+      if (memberId.equals(((Map<String, Object>) slot).get("memberId"))) return true;
+    }
+    return false;
   }
 
   private static Map<String, Object> stored(int status, int version) {

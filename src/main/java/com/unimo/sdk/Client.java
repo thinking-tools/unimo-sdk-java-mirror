@@ -2,6 +2,7 @@ package com.unimo.sdk;
 
 import com.unimo.sdk.client.Account;
 import com.unimo.sdk.client.ApiClient;
+import com.unimo.sdk.client.CacheStore;
 import com.unimo.sdk.client.Invites;
 import com.unimo.sdk.client.Members;
 import com.unimo.sdk.client.Members.MemberCredentials;
@@ -28,9 +29,16 @@ import java.util.concurrent.CompletableFuture;
  */
 public final class Client {
   private final String serviceUrl;
+  /** Where a login keeps the manifest this device trusts; null keeps nothing (each login trusts the server's). */
+  private final CacheStore cache;
 
   public Client(String serviceUrl) {
+    this(serviceUrl, null);
+  }
+
+  public Client(String serviceUrl, CacheStore cache) {
     this.serviceUrl = serviceUrl;
+    this.cache = cache;
   }
 
   /** Outcome of {@link #register}: the two provisioned devices + their recoverable seeds. */
@@ -112,7 +120,8 @@ public final class Client {
     String timestamp = Helpers.isoNow();
     Map<String, Object> payload =
         Json.obj(
-            "version", 1,
+            "suite", Consts.CRYPTO_SUITE,
+            "prevVersion", 0,
             "name", accountName.trim(),
             "email", mail,
             "type", Consts.VAULT_TYPE_ACCOUNT,
@@ -126,13 +135,12 @@ public final class Client {
             "createdAt", timestamp,
             "updatedAt", timestamp);
 
-    byte[] payloadSha = CryptoUtils.sha256(Helpers.utf8(Json.canonical(payload)));
     Map<String, Object> body =
         Json.obj(
             "payload", payload,
-            "payloadHash", Helpers.base64(payloadSha),
             "signerId", recovery.secrets.memberId,
-            "signature", Helpers.base64(CryptoPQ.sign(recovery.secrets.dsaKeys.secretKey, payloadSha)));
+            "signature",
+                Helpers.base64(CryptoPQ.sign(recovery.secrets.dsaKeys.secretKey, Helpers.utf8(Json.canonical(payload)))));
 
     return ApiClient.makeRequest("POST", serviceUrl + "/api/auth/register", body)
         .thenApply(
@@ -146,7 +154,7 @@ public final class Client {
 
   /** Authenticate with a device seed; returns an unlocked {@link VaultController}. */
   public CompletableFuture<VaultController> login(String accountName, byte[] deviceSeed) {
-    return VaultController.init(serviceUrl, accountName, Members.buildMember(deviceSeed));
+    return VaultController.init(serviceUrl, accountName, Members.buildMember(deviceSeed), cache);
   }
 
   /** Like {@link #login} but returns an {@link Account} (Tasker + Billing + optional live WS). */

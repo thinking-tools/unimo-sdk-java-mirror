@@ -3,7 +3,8 @@
 [![Release](https://jitpack.io/v/org.codeberg.thinking_tools/unimo-sdk-java.svg)](https://jitpack.io/#org.codeberg.thinking_tools/unimo-sdk-java)
 
 Java/Android port of the TypeScript E2EE client SDK (`sdk/ts`). Post-quantum (ML-DSA-87 +
-ML-KEM-1024), cSHAKE256-derived identities, AES-256-GCM content encryption — wire-compatible
+ML-KEM-1024), HKDF-SHA-384-derived keys, SHA-384 names, AES-256-GCM content encryption (crypto suite 2,
+CNSA 2.0 algorithms only) — wire-compatible
 with the gateway and the TS SDK.
 
 ## Status
@@ -29,20 +30,20 @@ Live coverage: **48 checks** in `IntegrationRunner` (email OTP → register/logi
 
 ## Dependencies (two)
 
-- **`org.bouncycastle:bcprov-jdk18on:1.81`** — ML-DSA-87, ML-KEM-1024, cSHAKE256. Used via
+- **`org.bouncycastle:bcprov-jdk18on:1.81`** — ML-DSA-87, ML-KEM-1024, HKDF-SHA-384. Used via
   **low-level APIs** (no JCA provider registration) to avoid clashing with Android's bundled
   `com.android.org.bouncycastle`.
 - **`com.squareup.okhttp3:okhttp:4.12.0`** — HTTP + WebSocket (Phase 2+).
 
-Everything else is core JVM: AES-GCM/SHA-256 (`javax.crypto`/`java.security`), Base64/Hex
+Everything else is core JVM: AES-GCM/SHA-384 (`javax.crypto`/`java.security`), Base64/Hex
 (BouncyCastle encoders), JSON (hand-rolled `shared/Json` — canonical writer + parser),
 `CompletableFuture` for the async network surface.
 
 ### Why not native PQC?
 
 `javax.crypto.KEM` (JDK 21) is only a generic API; ML-KEM/ML-DSA *implementations* are
-JDK 24+ (SunJCE) and Android 17 (Keystore) only. Neither works here: **cSHAKE256 has no
-native implementation in any JDK/Android provider**, and the SDK requires **seed-derived,
+JDK 24+ (SunJCE) and Android 17 (Keystore) only. Neither works here: **Android's providers have
+no HKDF**, and the SDK requires **seed-derived,
 exportable** keypairs (recovery devices re-derive keys from a seed) — the opposite of
 Android Keystore's non-exportable, hardware-bound keys. BouncyCastle is the only fit.
 
@@ -50,9 +51,9 @@ Android Keystore's non-exportable, hardware-bound keys. BouncyCastle is the only
 
 ```
 src/main/java/com/unimo/sdk/
-├── crypto/   CryptoPQ (ML-DSA/ML-KEM), AEAD (AES-GCM), CryptoUtils (sha256, cSHAKE256,
+├── crypto/   CryptoPQ (ML-DSA/ML-KEM), AEAD (AES-GCM), CryptoUtils (sha384, hkdf384, hashName,
 │             derivations), SeedRandom (deterministic keygen), CodedException
-├── shared/   Consts, Helpers (hex/base64/concat/u32be/chunkId), Json (canonical + parse)
+├── shared/   Consts, Helpers (hex/base64/concat), Json (canonical + parse)
 └── client/   (Phase 2+)
 conformance/  ConformanceRunner + vectors.json (golden oracle from the TS SDK)
 ```
@@ -216,17 +217,19 @@ java -cp "out:$CP" conformance.IntegrationRunner http://localhost:3000
 `conformance/vectors.json` is generated from the **real** noble/WebCrypto crypto:
 
 ```bash
-bun run sdk/ts/tools/gen-conformance.ts   # regenerate after any TS crypto change
+bun tools/gen-conformance.ts   # in ts-sdk: regenerate after any TS crypto change
 ```
 
 The Java port must reproduce every vector byte-for-byte (keygen-from-seed public keys,
-cSHAKE outputs, canonical JSON, AEAD wire bytes, cross-language sign/verify + decapsulate).
+SHA-384 and HKDF outputs, canonical JSON, AEAD wire bytes with associated data, the multi-chunk head,
+cross-language sign/verify + decapsulate).
 
 ## Interop contract (verified)
 
-- **ML-DSA-87**: FIPS-204 pure, empty context (`0x00‖0x00‖M`), hedged signing. Sign the raw
-  32-byte SHA-256 digest of the canonical JSON; `payloadHash = base64(digest)`.
+- **ML-DSA-87**: FIPS-204 pure, empty context (`0x00‖0x00‖M`), hedged signing, over the UTF-8
+  bytes of the canonical JSON.
 - **ML-KEM-1024**: FIPS-203; 64-byte seed = `d‖z`.
-- **cSHAKE256**: `N=""`, `S=personalization` (SP 800-185).
+- **HKDF-SHA-384**: no salt, info = the label string (RFC 5869). Names (memberId, KV keys, chunk ids)
+  are the first 32 bytes of SHA-384, as hex.
 - **AEAD**: AES-256-GCM, `[12B IV][ciphertext][16B tag]`.
 - **Canonical JSON**: recursive key sort + compact `JSON.stringify`.

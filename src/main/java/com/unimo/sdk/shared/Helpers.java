@@ -1,7 +1,5 @@
 package com.unimo.sdk.shared;
 
-import com.unimo.sdk.crypto.CryptoUtils;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -61,13 +59,5 @@ public final class Helpers {
     SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'");
     f.setTimeZone(TimeZone.getTimeZone("UTC"));
     return f.format(new Date());
-  }
-
-  /**
-   * Derive a chunkId for storage-v2 multi-chunk uploads:
-   * {@code chunkId = sha256( hexToBytes(fileId) || uploadNonce || u32be(chunkIndex) )}.
-   */
-  public static String deriveChunkId(String fileId, byte[] uploadNonce, int chunkIndex) {
-    return hex(CryptoUtils.sha256(concat(fromHex(fileId), uploadNonce, ByteBuffer.allocate(4).putInt(chunkIndex).array())));
   }
 }

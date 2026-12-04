@@ -29,17 +29,23 @@ public final class AEAD {
   }
 
   public static byte[] encrypt(byte[] key, byte[] plaintext) {
+    return encrypt(key, plaintext, null);
+  }
+
+  /** With associated data ({@code null} for none): authenticated, not stored; decrypt must pass the same bytes. */
+  public static byte[] encrypt(byte[] key, byte[] plaintext, byte[] aad) {
     byte[] iv = new byte[IV_LENGTH];
     RNG.nextBytes(iv);
-    return encrypt(key, plaintext, iv);
+    return encryptWithIv(key, plaintext, iv, aad);
   }
 
   /** Encrypt with a caller-supplied IV. Exposed for deterministic test vectors. */
-  public static byte[] encrypt(byte[] key, byte[] plaintext, byte[] iv) {
+  public static byte[] encryptWithIv(byte[] key, byte[] plaintext, byte[] iv, byte[] aad) {
     requireKey(key);
     try {
       Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
       c.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(TAG_BITS, iv));
+      if (aad != null) c.updateAAD(aad);
       byte[] sealed = c.doFinal(plaintext);
       return Helpers.concat(iv, sealed);
     } catch (Exception e) {
@@ -48,6 +54,11 @@ public final class AEAD {
   }
 
   public static byte[] decrypt(byte[] key, byte[] ciphertext) {
+    return decrypt(key, ciphertext, null);
+  }
+
+  /** Opens what {@link #encrypt(byte[], byte[], byte[])} sealed with the same associated data. */
+  public static byte[] decrypt(byte[] key, byte[] ciphertext, byte[] aad) {
     requireKey(key);
     if (ciphertext.length < IV_LENGTH) {
       throw new CodedException(
@@ -58,6 +69,7 @@ public final class AEAD {
       byte[] iv = Arrays.copyOfRange(ciphertext, 0, IV_LENGTH);
       Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
       c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(TAG_BITS, iv));
+      if (aad != null) c.updateAAD(aad);
       return c.doFinal(ciphertext, IV_LENGTH, ciphertext.length - IV_LENGTH);
     } catch (CodedException e) {
       throw e;

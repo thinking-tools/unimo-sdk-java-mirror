@@ -11,6 +11,7 @@ import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
 import com.unimo.sdk.shared.Validators;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -48,6 +49,8 @@ public final class VaultController {
   private final String vaultId;
   private final MemberInfoBasics activeMember;
   private volatile String authToken;
+  /** Where the manifest this device trusts is kept between logins; null keeps nothing. */
+  private final CacheStore cache;
 
   private final Object lock = new Object();
   private volatile Map<String, Object> vaultManifest;
@@ -83,53 +86,139 @@ public final class VaultController {
   public final ReactiveValue<Map<String, Object>> quota = new ReactiveValue<>(null);
 
   private VaultController(
-      String serviceUrl, String vaultId, String etag, String authToken, MemberInfoBasics activeMember) {
+      String serviceUrl, String vaultId, String etag, String authToken, MemberInfoBasics activeMember, CacheStore cache) {
     this.serviceUrl = serviceUrl;
     this.vaultId = vaultId;
     this.etag = etag;
     this.authToken = authToken;
     this.activeMember = activeMember;
+    this.cache = cache;
   }
 
-  /** Sign a login request, POST it, validate the returned manifest, and unlock the vault key. */
-  public static CompletableFuture<VaultController> init(String serviceUrl, String accountName, MemberInfoBasics member) {
+  /**
+   * Sign a login request, POST it, and hold the manifest the server answers with: the manifests after
+   * the one this device saved last time, each checked against the one before ({@link
+   * Validators#follows}), or, with nothing saved, the server's as it is.
+   */
+  @SuppressWarnings("unchecked")
+  public static CompletableFuture<VaultController> init(
+      String serviceUrl, String accountName, MemberInfoBasics member, CacheStore cache) {
     String name = accountName.trim();
+    ManifestResult saved = readSaved(cache, member, name);
     Map<String, Object> loginPayload =
-        Json.obj("accountName", name, "memberId", member.memberId, "timestamp", System.currentTimeMillis());
-    byte[] hash = CryptoUtils.sha256(Helpers.utf8(Json.canonical(loginPayload)));
+        Json.obj(
+            "accountName", name,
+            "memberId", member.memberId,
+            "timestamp", System.currentTimeMillis(),
+            "knownVersion", saved == null ? 0 : saved.version);
     Map<String, Object> loginBody =
         Json.obj(
             "payload", loginPayload,
-            "payloadHash", Helpers.base64(hash),
             "signerId", member.memberId,
-            "signature", Helpers.base64(CryptoPQ.sign(member.dsaKeys.secretKey, hash)));
+            "signature", Helpers.base64(CryptoPQ.sign(member.dsaKeys.secretKey, Helpers.utf8(Json.canonical(loginPayload)))));
 
     return ApiClient.makeRequest("POST", serviceUrl + "/api/auth/login", loginBody)
-        .thenApply(
+        .exceptionally(
+            failure -> {
+              // The gateway no longer lists this device in the account: removed, and its word is taken for it.
+              Throwable cause = failure instanceof CompletionException ? failure.getCause() : failure;
+              if (saved != null
+                  && cause instanceof CodedException
+                  && "NOT_A_MEMBER".equals(((CodedException) cause).getCode())) {
+                throw new CodedException("This device is no longer a member of \"" + name + "\".", "MEMBER_REVOKED", cause);
+              }
+              throw failure instanceof CompletionException ? (CompletionException) failure : new CompletionException(failure);
+            })
+        .thenCompose(
             resp -> {
               if (!Boolean.TRUE.equals(resp.get("ok"))) {
                 throw new CodedException(String.valueOf(resp.getOrDefault("message", "Login failed")), "LOGIN_FAILED");
               }
-              @SuppressWarnings("unchecked")
-              Map<String, Object> manifest = (Map<String, Object>) resp.get("accountVault");
-              @SuppressWarnings("unchecked")
-              Map<String, Object> payload = manifest == null ? null : (Map<String, Object>) manifest.get("payload");
-              if (manifest == null
-                  || !Validators.isValidVaultManifest(manifest, Consts.VAULT_TYPE_ACCOUNT)
-                  || !name.equals(payload.get("name"))) {
+              Map<String, Object> head = (Map<String, Object>) resp.get("accountVault");
+              int headVersion = intOr(resp.get("manifestVersion"), 1);
+              if (head == null || !(head.get("payload") instanceof Map) || !name.equals(payloadOf(head).get("name"))) {
                 throw new CodedException("Invalid vault manifest received from server", "INVALID_MANIFEST");
               }
+              if (saved != null && headVersion < saved.version) {
+                throw new CodedException(
+                    "Manifest rollback: server " + headVersion + " < saved " + saved.version, "MANIFEST_ROLLBACK");
+              }
+              if (saved != null && headVersion == saved.version && !Json.canonical(head).equals(Json.canonical(saved.vault))) {
+                throw new CodedException("The server holds another manifest under the saved version", "MANIFEST_UNTRUSTED");
+              }
+              // shortcut: a device without a saved manifest trusts the one the server hands it if a manager it
+              // lists signed it; an anchor sealed into the invite (the inviter's version and manifest hash) would close that.
+              if (saved == null && !Validators.isValidVaultManifest(head, Consts.VAULT_TYPE_ACCOUNT)) {
+                throw new CodedException("Invalid vault manifest received from server", "INVALID_MANIFEST");
+              }
+              // Behind the server: the latest is taken in one step when a manager this device trusts signed it.
+              boolean signedByTrusted =
+                  saved != null && headVersion > saved.version && Validators.follows(saved.vault, saved.version, head, headVersion);
+              ManifestResult start = saved != null && !signedByTrusted ? saved : new ManifestResult(head, headVersion);
               VaultController vc =
                   new VaultController(
                       serviceUrl,
-                      (String) payload.get("id"),
+                      (String) payloadOf(start.vault).get("id"),
                       (String) resp.get("vaultEtag"),
                       (String) resp.get("authToken"),
-                      member);
-              vc.hold(new ManifestResult(manifest, intOr(resp.get("manifestVersion"), 1)));
+                      member,
+                      cache);
+              vc.hold(start);
               vc.takeQuota(resp);
-              return vc;
+              // Signed by a manager it does not know: the manifests in between show who added that one.
+              CompletableFuture<Boolean> caughtUp =
+                  headVersion > start.version ? vc.exclusive(() -> vc.adoptFrom(start)) : CompletableFuture.completedFuture(false);
+              return caughtUp.thenApply(
+                  adopted -> {
+                    vc.save();
+                    return vc;
+                  });
             });
+  }
+
+  private static String savedKey(MemberInfoBasics member) {
+    return "unimo-manifest-" + member.memberId;
+  }
+
+  private static byte[] savedSealKey(MemberInfoBasics member) {
+    return CryptoUtils.hkdf384(member.memberSeed, "unimo-cache-v1", 32);
+  }
+
+  /** The manifest this device saved, still valid and of {@code accountName}; null when there is none. An
+   *  entry that does not open is dropped. Same entry as the TS SDK's cache. */
+  @SuppressWarnings("unchecked")
+  private static ManifestResult readSaved(CacheStore cache, MemberInfoBasics member, String accountName) {
+    if (cache == null) return null;
+    String sealed = cache.getItem(savedKey(member));
+    if (sealed == null) return null;
+    try {
+      Map<String, Object> entry =
+          Json.parseObject(new String(AEAD.decrypt(savedSealKey(member), Helpers.fromBase64(sealed)), StandardCharsets.UTF_8));
+      Map<String, Object> vault = (Map<String, Object>) entry.get("vault");
+      if (!Validators.isValidVaultManifest(vault, Consts.VAULT_TYPE_ACCOUNT) || !accountName.equals(payloadOf(vault).get("name"))) {
+        return null;
+      }
+      return new ManifestResult(vault, ((Number) entry.get("version")).intValue());
+    } catch (RuntimeException unreadable) {
+      System.err.println("[Vault] saved manifest unreadable, dropping: " + unreadable);
+      cache.removeItem(savedKey(member));
+      return null;
+    }
+  }
+
+  /** Best effort: seal the manifest held into the cache, where the next login's chain starts. */
+  private void save() {
+    if (cache == null) return;
+    try {
+      Map<String, Object> entry;
+      synchronized (lock) {
+        entry = Json.obj("vault", vaultManifest, "version", manifestVersion, "etag", etag);
+      }
+      byte[] sealed = AEAD.encrypt(savedSealKey(activeMember), Helpers.utf8(Json.canonical(entry)));
+      cache.setItem(savedKey(activeMember), Helpers.base64(sealed));
+    } catch (RuntimeException e) {
+      System.err.println("[Vault] saving the manifest failed: " + e);
+    }
   }
 
   /**
@@ -263,14 +352,25 @@ public final class VaultController {
    * server that is not ahead stands.
    */
   private CompletableFuture<Boolean> put(ManifestResult base, int attempt) {
-    return signAndPut()
+    Map<String, Object> signed = signHeld();
+    return send(signed)
         .thenCompose(
             answer -> {
               if (Boolean.TRUE.equals(answer.get("ok"))) {
-                synchronized (lock) {
-                  manifestVersion = ((Number) answer.get("version")).intValue();
-                  etag = (String) answer.get("etag");
+                int version = intOr(answer.get("version"), 0);
+                // Versions are the server's numbers: one not above the base would let an older manifest follow it.
+                if (version <= base.version) {
+                  throw new CodedException("Manifest update answered as version " + version, "MANIFEST_UNTRUSTED");
                 }
+                synchronized (lock) {
+                  vaultManifest = signed;
+                  manifestVersion = version;
+                  etag = (String) answer.get("etag");
+                  // New collection keys from a key rotation are taken only now that the server holds them: a
+                  // save made under one before would be lost with an update that is refused.
+                  mergeCollections(decryptCollectionsList(payloadOf(signed), collectionsKey));
+                }
+                save();
                 return CompletableFuture.completedFuture(true);
               }
               CodedException refused =
@@ -278,11 +378,10 @@ public final class VaultController {
                       "Manifest update failed: " + answer.get("statusCode") + " " + answer.get("message"),
                       "MANIFEST_UPDATE_FAILED");
               if (attempt >= MANIFEST_CAS_RETRIES) throw refused;
-              return fetchLatestManifest(keyEpoch(payloadOf(base.vault)))
+              return adoptFrom(base)
                   .handle(
-                      (latest, unreachable) -> {
-                        if (unreachable != null || latest.version <= base.version) throw refused;
-                        hold(latest);
+                      (adopted, unreachable) -> {
+                        if (unreachable != null || !adopted) throw refused;
                         Runnable announce = onAdopted;
                         if (announce != null) announce.run();
                         return false;
@@ -290,62 +389,80 @@ public final class VaultController {
             });
   }
 
-  private CompletableFuture<Map<String, Object>> signAndPut() {
+  /** The held manifest signed as the update of the version held: what the server holds once it takes it. */
+  private Map<String, Object> signHeld() {
     Map<String, Object> payload = payload();
     synchronized (lock) {
+      payload.put("prevVersion", manifestVersion); // signed: an old update can't be put again
       payload.put("updatedAt", Helpers.isoNow());
     }
-    byte[] hash = CryptoUtils.sha256(Helpers.utf8(Json.canonical(payload)));
-    Map<String, Object> body =
-        Json.obj(
-            "prevVersion", manifestVersion,
-            "payload", payload,
-            "payloadHash", Helpers.base64(hash),
-            "signerId", activeMember.memberId,
-            "signature", Helpers.base64(CryptoPQ.sign(activeMember.dsaKeys.secretKey, hash)));
+    return Json.obj(
+        "payload", payload,
+        "signerId", activeMember.memberId,
+        "signature", Helpers.base64(CryptoPQ.sign(activeMember.dsaKeys.secretKey, Helpers.utf8(Json.canonical(payload)))));
+  }
+
+  private CompletableFuture<Map<String, Object>> send(Map<String, Object> signed) {
     // Tokens expire while the app stays open: on 401 the token is refreshed and the same signed manifest sent once more.
     String url = serviceUrl + "/api/auth/manifest";
     return Tasker.withReauth(
-            () -> ApiClient.authRequest("PUT", url, authToken, body, authedHeaders(), this), this::handleAuthError)
+            () -> ApiClient.authRequest("PUT", url, authToken, signed, authedHeaders(), this), this::handleAuthError)
         .thenApply(ApiClient.ApiResponse::jsonObject);
   }
 
-  // ── manifest refresh (GET /api/auth/manifest) + reauth ──
+  // ── manifest refresh (GET /api/auth/manifest?after=N) + reauth ──
 
-  /** The server's answer to {@code GET /api/auth/manifest}, not yet verified. */
-  private CompletableFuture<Map<String, Object>> fetchManifestAnswer() {
-    String url = serviceUrl + "/api/auth/manifest";
+  /** The latest manifest, or with {@code after} the manifests after that version, oldest first; not yet checked. */
+  @SuppressWarnings("unchecked")
+  private CompletableFuture<List<ManifestResult>> fetchManifests(Integer after) {
+    String url = serviceUrl + "/api/auth/manifest" + (after == null ? "" : "?after=" + after);
     return Tasker.withReauth(
             () -> ApiClient.authRequest("GET", url, authToken, null, authedHeaders(), this), this::handleAuthError)
         .thenApply(
             resp -> {
               Map<String, Object> body = resp.ok() ? resp.jsonObject() : null;
-              if (body == null || !Boolean.TRUE.equals(body.get("ok"))) {
+              if (body == null || !Boolean.TRUE.equals(body.get("ok")) || !(body.get("manifests") instanceof List)) {
                 throw new CodedException("Manifest fetch failed: " + resp.status, "MANIFEST_FETCH_FAILED");
               }
-              return body;
+              List<ManifestResult> chain = new ArrayList<>();
+              for (Object o : (List<Object>) body.get("manifests")) {
+                Map<String, Object> m = (Map<String, Object>) o;
+                chain.add(new ManifestResult((Map<String, Object>) m.get("accountVault"), intOr(m.get("version"), 0)));
+              }
+              return chain;
             });
   }
 
-  private static int versionIn(Map<String, Object> manifestAnswer) {
-    return intOr(manifestAnswer.get("version"), 1);
-  }
-
-  /** The manifest in {@code answer}. Fails unless it is valid, of this vault, and not below
-   *  {@code floorEpoch} (see {@link #rollbackCheckedEpoch}). */
-  @SuppressWarnings("unchecked")
-  private ManifestResult verified(Map<String, Object> answer, long floorEpoch) {
-    Map<String, Object> vault = (Map<String, Object>) answer.get("accountVault");
-    if (!Validators.isValidVaultManifest(vault, Consts.VAULT_TYPE_ACCOUNT)
-        || !vaultId.equals(payloadOf(vault).get("id"))) {
-      throw new CodedException("Invalid vault manifest received from server", "INVALID_MANIFEST");
-    }
-    rollbackCheckedEpoch(floorEpoch, payloadOf(vault));
-    return new ManifestResult(vault, versionIn(answer));
-  }
-
-  private CompletableFuture<ManifestResult> fetchLatestManifest(long floorEpoch) {
-    return fetchManifestAnswer().thenApply(answer -> verified(answer, floorEpoch));
+  /**
+   * Take in the server's latest manifest when a manager of {@code from} signed it ({@link
+   * Validators#follows}); when not, the manifests in between, each checked against the one before it,
+   * show who added its signer. Holds the last; false when there was none. Inside an update {@code from}
+   * is the manifest the update started from, since the change edits the held one.
+   */
+  private CompletableFuture<Boolean> adoptFrom(ManifestResult from) {
+    return fetchManifests(null)
+        .thenCompose(
+            latest -> {
+              ManifestResult head = latest.isEmpty() ? from : latest.get(0);
+              if (head.version == from.version) return CompletableFuture.completedFuture(Collections.<ManifestResult>emptyList());
+              return Validators.follows(from.vault, from.version, head.vault, head.version)
+                  ? CompletableFuture.completedFuture(Collections.singletonList(head))
+                  : fetchManifests(from.version);
+            })
+        .thenApply(
+            chain -> {
+              if (chain.isEmpty()) return false;
+              ManifestResult trusted = from;
+              for (ManifestResult next : chain) {
+                if (!Validators.follows(trusted.vault, trusted.version, next.vault, next.version)) {
+                  throw new CodedException("The server sent a manifest no manager of this device signed", "MANIFEST_UNTRUSTED");
+                }
+                trusted = next;
+              }
+              hold(trusted);
+              save();
+              return true;
+            });
   }
 
   /**
@@ -355,41 +472,7 @@ public final class VaultController {
    * came back.
    */
   public CompletableFuture<Boolean> timeToFetchUpdate() {
-    return exclusive(
-        () ->
-            fetchManifestAnswer()
-                .thenApply(
-                    answer -> {
-                      // A refresh that finds the version already held (every reconnect, and the first
-                      // connection after a login) has nothing to verify, unwrap or decrypt again.
-                      if (versionIn(answer) == manifestVersion) return false;
-                      hold(verified(answer, keyEpoch(payload())));
-                      return true;
-                    }));
-  }
-
-  /**
-   * Rollback floor for a fetched manifest. {@code keyEpoch} only ever increases (rotation bumps it
-   * in {@link #rotateAndRewrapForMembers}), so a fetched manifest whose epoch is below the one held
-   * is a replayed/rolled-back manifest from the untrusted server — reject it rather than adopt
-   * (which would undo a member removal or re-derive down to retired keys). Fails closed when the
-   * fetched epoch is missing or non-integer.
-   *
-   * <p>In-session mitigation only: with no persisted floor, the first manifest of a session and any
-   * rollback across a restart remain undefended. Package-private for unit testing.
-   */
-  static long rollbackCheckedEpoch(long oldEpoch, Map<String, Object> newPayload) {
-    Object raw = newPayload == null ? null : newPayload.get("keyEpoch");
-    if (raw instanceof Double || raw instanceof Float || !(raw instanceof Number)) {
-      throw new CodedException("fetched manifest has a missing or non-integer keyEpoch", "INVALID_MANIFEST");
-    }
-    long newEpoch = ((Number) raw).longValue();
-    if (newEpoch < oldEpoch) {
-      throw new CodedException(
-          "manifest rollback rejected: fetched keyEpoch " + newEpoch + " < current " + oldEpoch,
-          "MANIFEST_ROLLBACK");
-    }
-    return newEpoch;
+    return exclusive(() -> adoptFrom(new ManifestResult(vaultManifest, manifestVersion)));
   }
 
   /** Outcome of a reauth attempt, classifying the gateway response by retryability. */
@@ -408,7 +491,7 @@ public final class VaultController {
   /**
    * Pure classification of a {@code POST /api/auth/reauth} response (route in
    * {@code secure.gateway.unimo/src/users/routes.ts}). Package-private + static so the
-   * retryability rules are unit-testable in isolation, mirroring {@link #rollbackCheckedEpoch}.
+   * retryability rules are unit-testable in isolation.
    * {@code body} is the parsed JSON when the response parses, else null.
    */
   static ReauthOutcome classifyReauth(int status, Map<String, Object> body) {
@@ -423,19 +506,18 @@ public final class VaultController {
       // 2xx without a usable non-empty String authToken: gateway/version skew — treat as not-refreshed.
       return ReauthOutcome.REJECTED;
     }
-    // The gateway's NOT_A_MEMBER (a 401 for a member it no longer lists): the one rejection with a
-    // known cause. Apps wipe the account on it, so a bare 401 (bad signature, clock skew) must not
-    // be promoted.
+    // The gateway's NOT_A_MEMBER (a 401 for a member it no longer lists). Apps wipe the account on it,
+    // so a bare 401 (bad signature, clock skew) must not be promoted.
     if (body != null && "NOT_A_MEMBER".equals(body.get("code"))) return ReauthOutcome.REVOKED;
-    // 404 account gone, 401 bad signature/clock skew, 403 role unknown: definitive, don't spin.
-    if (status == 404 || status == 401 || status == 403) return ReauthOutcome.REJECTED;
+    // 404 account gone, 401 bad signature/clock skew, 403 role unknown, 426 app too old: definitive, don't spin.
+    if (status == 404 || status == 401 || status == 403 || status == 426) return ReauthOutcome.REJECTED;
     // 400 (catch-all incl. infra), 409 (replay — a duplicated POST can trip this), 429, 5xx: retry.
     return ReauthOutcome.TRANSIENT;
   }
 
   /**
    * Single-flight reauth: concurrent callers (a Connection upgrade-401, {@link #invokeAuthed}'s
-   * 401, {@link #fetchLatestManifest}'s 401) share one {@code POST /api/auth/reauth} and adopt one
+   * 401, {@link #fetchManifests}'s 401) share one {@code POST /api/auth/reauth} and adopt one
    * refreshed token, instead of racing N signed reauths whose token regenerations invalidate each
    * other. The per-vault gateway rate limit (429) and this single-flight together replace the old
    * 3-in-5s client-side throttle, which folded transient failures into a permanent halt.
@@ -447,7 +529,7 @@ public final class VaultController {
       try {
         started = dispatchReauth();
       } catch (RuntimeException e) {
-        // a sync throw (sign/sha256 preamble, send()'s sync part) must still yield a future, or
+        // a sync throw (the sign preamble, send()'s sync part) must still yield a future, or
         // Connection's reconnect .whenComplete never attaches and the WebSocket stalls silently
         started = CompletableFuture.completedFuture(ReauthOutcome.TRANSIENT);
       }
@@ -470,13 +552,12 @@ public final class VaultController {
             "memberId", activeMember.memberId,
             "vaultId", getId(),
             "timestamp", nowTime,
-            "reqId", UUID.randomUUID().toString());
-    byte[] hash = CryptoUtils.sha256(Helpers.utf8(Json.canonical(payload)));
+            "reqId", UUID.randomUUID().toString(),
+            "knownVersion", manifestVersion);
     Map<String, Object> body =
         Json.obj(
             "payload", payload,
-            "payloadHash", Helpers.base64(hash),
-            "signature", Helpers.base64(CryptoPQ.sign(activeMember.dsaKeys.secretKey, hash)));
+            "signature", Helpers.base64(CryptoPQ.sign(activeMember.dsaKeys.secretKey, Helpers.utf8(Json.canonical(payload)))));
     // send() (not makeRequest) so the HTTP status survives for classification.
     return ApiClient.send(
             "POST", serviceUrl + "/api/auth/reauth", Helpers.utf8(Json.canonical(body)), Collections.emptyMap(), this)
@@ -507,7 +588,7 @@ public final class VaultController {
   }
 
   /**
-   * Boolean view of {@link #reauth()} for the two HTTP callers ({@link #fetchLatestManifest},
+   * Boolean view of {@link #reauth()} for the two HTTP callers ({@link #fetchManifests},
    * {@link #invokeAuthed}) that only need "did the token refresh, should I retry once". This is the
    * public surface; {@link #reauth()} is package-private and exposes the full tri-state to in-package
    * callers (e.g. {@link Connection}).
@@ -547,17 +628,28 @@ public final class VaultController {
       Map<String, Object> detail = Validators.getMemberFromMemberSlots(newDetails, slot.get("memberId"));
       if (detail == null) throw new CodedException("Missing detail for " + slot.get("memberId"), "MISSING_DETAIL");
       CryptoPQ.Encapsulated enc = CryptoPQ.encapsulate(Helpers.fromBase64((String) detail.get("memberKemPubkey")));
-      byte[] roleKey = CryptoUtils.deriveKeyForRole((String) slot.get("memberRole"), newVaultKey);
+      String role = (String) detail.get("memberRole"); // the slot's own role is public, a server could change it
+      byte[] roleKey = CryptoUtils.deriveKeyForRole(role, newVaultKey);
       byte[] wrapped = AEAD.encrypt(enc.sharedSecret, roleKey);
       if (roleKey != newVaultKey) Arrays.fill(roleKey, (byte) 0); // never zero the shared master-key reference
       Arrays.fill(enc.sharedSecret, (byte) 0);
+      slot.put("memberRole", role);
       slot.put("memberKemCiphertext", Helpers.base64(enc.cipherText));
       slot.put("memberVaultKeyWrapped", Helpers.base64(wrapped));
       slot.put("updatedAt", System.currentTimeMillis());
       rewrappedSlots.add(slot);
     }
     String managerOnlyMemberList = Members.encryptMemberList(newDetails, newManagerKey);
-    String collectionsEncrypted = encryptCollectionsList(newCollectionsKey); // re-key the real list
+    // Each collection gets a new key with the vault's, so what is written from now on is under keys a removed
+    // device never had; the earlier ones stay for what is not saved again yet (it is rewritten whole when it is).
+    List<Object> minimal = new ArrayList<>();
+    for (CollectionController c : collections.get()) {
+      List<byte[]> keys = new ArrayList<>();
+      keys.add(AEAD.generateRawAEADKeyData());
+      keys.addAll(c.keys());
+      minimal.add(c.minimalMap(keys));
+    }
+    String collectionsEncrypted = encryptList(newCollectionsKey, minimal);
 
     // The move to the new key: nothing from here on can fail.
     if (managerOnlyArea != null) payload.put("managerOnlyArea", managerOnlyArea);
@@ -599,6 +691,7 @@ public final class VaultController {
     Map<String, Object> newDetail =
         Json.obj(
             "memberId", memberId,
+            "memberRole", memberRole,
             "memberName", memberName,
             "memberKemPubkey", kemPubkeyB64,
             "memberAddedBy", activeMember.memberId,
@@ -659,14 +752,20 @@ public final class VaultController {
     List<CollectionController> out = new ArrayList<>();
     for (Object o : (List<Object>) Json.parse(Helpers.fromUtf8(plain))) {
       Map<String, Object> c = (Map<String, Object>) o;
-      out.add(
+      CollectionController listed =
           new CollectionController(
               (String) c.get("colId"),
               (String) c.get("colType"),
               (String) c.get("colName"),
               Helpers.fromBase64((String) c.get("colEncKey")),
               this,
-              null));
+              null);
+      if (c.get("colOldKeys") instanceof List) {
+        List<byte[]> keys = new ArrayList<>(listed.keys());
+        for (Object k : (List<Object>) c.get("colOldKeys")) keys.add(Helpers.fromBase64((String) k));
+        listed.adoptKeys(keys);
+      }
+      out.add(listed);
     }
     return out;
   }
@@ -674,6 +773,10 @@ public final class VaultController {
   private String encryptCollectionsList(byte[] key) {
     List<Object> minimal = new ArrayList<>();
     for (CollectionController c : collections.get()) minimal.add(c.minimalMap());
+    return encryptList(key, minimal);
+  }
+
+  private static String encryptList(byte[] key, List<Object> minimal) {
     return Helpers.base64(AEAD.encrypt(key, Helpers.utf8(Json.canonical(minimal))));
   }
 
@@ -693,7 +796,10 @@ public final class VaultController {
     List<CollectionController> merged = new ArrayList<>();
     for (CollectionController fresh : listed) {
       CollectionController existing = unlisted.remove(fresh.getId());
-      if (existing != null) existing.adoptName(fresh.getName());
+      if (existing != null) {
+        existing.adoptName(fresh.getName());
+        existing.adoptKeys(fresh.keys());
+      }
       merged.add(existing != null ? existing : fresh);
     }
     collections.set(merged);
