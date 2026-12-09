@@ -6,7 +6,9 @@ import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -91,7 +93,7 @@ public final class KVContent {
 
   /** Serialize the map to a JSON object (UTF-8). Order-free: the blob is parsed, never hashed. */
   public synchronized byte[] serialize() {
-    return Helpers.utf8(Json.canonical(data.get()));
+    return Helpers.utf8(Json.write(data.get()));
   }
 
   public synchronized Object get(String key) {
@@ -116,7 +118,16 @@ public final class KVContent {
    * there, or a patch of one that holds no object, does nothing. Returns the keys that changed.
    */
   public synchronized Set<String> apply(List<Op> ops) {
-    for (Op op : ops) if (op.kind == Op.Kind.SET) validateKey(op.key);
+    for (Op op : ops) {
+      if (op.kind == Op.Kind.DELETE) continue;
+      if (op.kind == Op.Kind.SET) validateKey(op.key);
+      Set<Object> path = Collections.newSetFromMap(new IdentityHashMap<>());
+      String why = Json.isWellFormed(op.key) ? unsaveable(op.value, path) : "half a character";
+      if (why != null) {
+        throw new CodedException(
+            "Key \"" + op.key + "\" holds " + why + ", which a save would not carry as it is", "UNSAVEABLE_VALUE");
+      }
+    }
     Map<String, Object> map = data.get();
     Set<String> changed = new LinkedHashSet<>();
     for (Op op : ops) {
@@ -228,6 +239,45 @@ public final class KVContent {
     Map<String, Object> out = new LinkedHashMap<>((Map<String, Object>) object);
     out.putAll((Map<String, Object>) fields);
     return out;
+  }
+
+  /**
+   * What in {@code value} a save would not carry to every SDK as it is, or null. What passes is I-JSON (RFC
+   * 7493), which the TS, Java and Swift SDKs all read alike: null, booleans, strings without half a character
+   * (a surrogate without its pair, which UTF-8 cannot hold), finite numbers within +-(2^53 - 1) (JS holds no
+   * more exactly: store a larger one as a string), and lists and string-keyed maps of these.
+   * {@code path} holds the containers {@code value} is inside of, to find a cycle.
+   */
+  private static String unsaveable(Object v, Set<Object> path) {
+    if (v == null || v instanceof Boolean) return null;
+    if (v instanceof String) return Json.isWellFormed((String) v) ? null : "half a character";
+    if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
+      long n = ((Number) v).longValue();
+      return n >= -Json.MAX_SAFE_INTEGER && n <= Json.MAX_SAFE_INTEGER ? null : n + " (beyond 2^53 - 1: store it as a string)";
+    }
+    if (v instanceof Double || v instanceof Float) {
+      double d = ((Number) v).doubleValue();
+      if (!Double.isFinite(d)) return String.valueOf(d);
+      return Math.abs(d) <= Json.MAX_SAFE_INTEGER ? null : d + " (beyond 2^53 - 1: store it as a string)";
+    }
+    if (!(v instanceof Map) && !(v instanceof List)) return "a " + v.getClass().getName();
+    if (!path.add(v)) return "a cycle";
+    Collection<?> items;
+    if (v instanceof Map) {
+      for (Object key : ((Map<?, ?>) v).keySet()) {
+        if (!(key instanceof String)) return "a key that is not a string";
+        if (!Json.isWellFormed((String) key)) return "half a character";
+      }
+      items = ((Map<?, ?>) v).values();
+    } else {
+      items = (List<?>) v;
+    }
+    for (Object item : items) {
+      String why = unsaveable(item, path);
+      if (why != null) return why;
+    }
+    path.remove(v); // the same list twice, not inside itself, is no cycle
+    return null;
   }
 
   private void validateKey(String key) {

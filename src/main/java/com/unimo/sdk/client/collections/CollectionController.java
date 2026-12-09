@@ -161,7 +161,7 @@ public final class CollectionController {
     synchronized (lock) {
       if (content == null) content = create(colType);
       kv = content;
-      metaBytes = Helpers.utf8(Json.canonical(meta));
+      metaBytes = Helpers.utf8(Json.write(meta)); // parsed, never signed: a fraction another SDK wrote stays
     }
     byte[] contentBytes = kv.serialize();
     int len = metaBytes.length;
@@ -177,9 +177,24 @@ public final class CollectionController {
     return new byte[][] {meta, content};
   }
 
-  /** The blob's meta, carrying the version the server stored it under. */
-  private static Map<String, Object> metaOf(byte[] metaBytes, int version) {
+  /**
+   * The blob's meta, carrying the version the server stored it under, refused when it is older than
+   * {@code seen}, the version this device holds. A save carries in its meta the version it was built on, and
+   * the server's compare-and-swap makes that the head it replaced: served under a later version, a save
+   * built on one before {@code seen} is an old save the gateway hands out as new. {@code seen} 0: nothing to
+   * compare, what is handed out is taken.
+   */
+  private Map<String, Object> metaOf(byte[] metaBytes, int version, int seen) {
     Map<String, Object> m = Json.parseObject(Helpers.fromUtf8(metaBytes));
+    Object builtOn = m.get("version");
+    if (seen > 0 && version > seen && !(builtOn instanceof Number && ((Number) builtOn).longValue() >= seen)) {
+      CodedException rollback =
+          new CodedException(
+              "Collection " + colId + ": the gateway serves version " + version + ", built on " + builtOn
+                  + ", to a device that holds version " + seen,
+              "COLLECTION_ROLLBACK");
+      throw vault == null ? rollback : vault.untrusted(rollback);
+    }
     m.put("version", (long) version);
     return m;
   }
@@ -221,7 +236,7 @@ public final class CollectionController {
             dl -> {
               requireKeyedMap(colType);
               byte[][] parts = parsePayload(dl.data);
-              Map<String, Object> loaded = metaOf(parts[0], dl.version);
+              Map<String, Object> loaded = metaOf(parts[0], dl.version, 0);
               KVContent kv = KVContent.deserialize(parts[1]);
               KVContent existing;
               synchronized (lock) {
@@ -342,7 +357,7 @@ public final class CollectionController {
                 newer = dl.version > getVersion();
                 if (newer) {
                   byte[][] parts = parsePayload(dl.data);
-                  Map<String, Object> pulled = metaOf(parts[0], dl.version);
+                  Map<String, Object> pulled = metaOf(parts[0], dl.version, getVersion());
                   synchronized (lock) {
                     meta = pulled;
                   }

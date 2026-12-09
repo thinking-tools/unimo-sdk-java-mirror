@@ -162,6 +162,31 @@ class VaultFailedUpdateTest {
   }
 
   @Test
+  void aCollectionNameIsTakenOnlyAsGiven() throws Exception {
+    VaultController vault = login();
+    Tasker tasker = new Tasker(gateway.url());
+    await(vault.createCollection("notes", Consts.COLLECTION_TYPE_KV, tasker));
+    await(vault.createCollection("todo", Consts.COLLECTION_TYPE_KV, tasker));
+    String todo = vault.listCollections().get(1).getId();
+    int sent = gateway.manifests.size();
+
+    for (String name : new String[] {" notes", "notes ", "\tlinks", "", "a/b", "n\u00f6tes", String.join("", java.util.Collections.nCopies(65, "x"))}) {
+      CodedException created = assertThrows(CodedException.class, () -> vault.createCollection(name, Consts.COLLECTION_TYPE_KV, tasker));
+      assertEquals("INVALID_COLLECTION_NAME", created.getCode(), name);
+      CodedException renamed = assertThrows(CodedException.class, () -> vault.renameCollectionById(todo, name));
+      assertEquals("INVALID_COLLECTION_NAME", renamed.getCode(), name);
+    }
+    ExecutionException taken = assertThrows(ExecutionException.class, () -> await(vault.renameCollectionById(todo, "notes")));
+    assertEquals("DUPLICATE_COLLECTION", ((CodedException) taken.getCause()).getCode());
+    assertEquals(sent, gateway.manifests.size()); // nothing refused went out
+
+    await(vault.renameCollectionById(todo, "todo")); // its own name is not taken
+    await(vault.renameCollectionById(todo, "tasks"));
+    List<CollectionController> listed = login().listCollections();
+    assertEquals(Arrays.asList("notes", "tasks"), Arrays.asList(listed.get(0).getName(), listed.get(1).getName()));
+  }
+
+  @Test
   void aRenameTheServerDoesNotTakeGoesBack() throws Exception {
     VaultController vault = login();
     await(vault.createCollection("notes", Consts.COLLECTION_TYPE_KV, new Tasker(gateway.url())));
@@ -426,12 +451,56 @@ class VaultFailedUpdateTest {
   @Test
   void anUpdateTheServerAnswersWithAVersionNotAboveItsBaseIsRefused() throws Exception {
     VaultController vault = login();
+    AtomicReference<CodedException> told = new AtomicReference<>();
+    vault.onUntrusted = told::set;
     gateway.answerNextPutWith = 1;
 
     ExecutionException refused = assertThrows(ExecutionException.class, () -> await(invite(vault)));
     assertEquals("MANIFEST_UNTRUSTED", ((CodedException) refused.getCause()).getCode());
+    assertSame(refused.getCause(), told.get()); // the app hears of it
     assertEquals(1, vault.getManifestVersion());
     assertEquals(null, vault.getPendingInvite(INVITE));
+  }
+
+  @Test
+  void aMemberRemovedByAnUpdateWhoseAnswerWasLostIsRemovedOnce() throws Exception {
+    VaultController laptop = login();
+    int slots = memberSlots(gateway.committed()).size();
+    byte[] phoneSeed = seed();
+    await(laptop.addMemberWithSeed(phoneSeed, "phone", Consts.ROLE_MEMBER, null));
+    int sent = gateway.manifests.size();
+
+    gateway.loseNextPutAnswer = true;
+    assertTrue(await(laptop.removeMember(Members.buildMember(phoneSeed).memberId))); // not MEMBER_NOT_FOUND
+
+    assertEquals(sent + 1, gateway.manifests.size());
+    assertEquals(slots, memberSlots(gateway.committed()).size());
+    assertEquals(slots, memberSlots(laptop.getManifest()).size());
+  }
+
+  @Test
+  void aCollectionWhoseRemovalIsRefusedStaysListedWithItsBlob() throws Exception {
+    VaultController vault = login();
+    Tasker tasker = new Tasker(gateway.url());
+    KVContent content = await(vault.createCollection("notes", Consts.COLLECTION_TYPE_KV, tasker));
+    CollectionController notes = vault.listCollections().get(0);
+    String delete = "DELETE /api/storage/" + vault.getId() + "/" + notes.getId();
+
+    gateway.refuseNextPut(503);
+    assertThrows(ExecutionException.class, () -> await(vault.removeCollectionById(tasker, notes.getId())));
+
+    assertSame(notes, vault.listCollections().get(0));
+    assertFalse(gateway.requests.contains(delete), "the blob of a collection still listed was trashed");
+    content.set("k", "kept");
+    await(notes.flush()); // not disposed: it still saves
+
+    assertTrue(await(vault.removeCollectionById(tasker, notes.getId())));
+    assertTrue(vault.listCollections().isEmpty());
+    assertTrue(gateway.requests.contains(delete));
+    assertTrue(login().listCollections().isEmpty());
+    content.set("k", "after");
+    ExecutionException disposed = assertThrows(ExecutionException.class, () -> await(notes.flush()));
+    assertEquals("DISPOSED", ((CodedException) disposed.getCause()).getCode());
   }
 
   /** The value at {@code key} in the vault's first collection, as a fresh load reads it. */

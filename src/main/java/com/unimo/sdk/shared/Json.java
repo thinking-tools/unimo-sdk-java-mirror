@@ -17,6 +17,7 @@ import java.util.Map;
  * (integral), Double (fractional), Boolean, null. The canonical serializer rejects
  * Double/Float — signed payloads only ever carry integers, and ECMAScript number formatting
  * for non-integers is intentionally not replicated (fail loud rather than diverge silently).
+ * {@link #write} takes them, for content that is parsed and never signed.
  */
 public final class Json {
   private Json() {}
@@ -39,15 +40,36 @@ public final class Json {
 
   // ───────────────────────── Canonical serialization ─────────────────────────
 
+  /** The largest whole number every SDK reads exactly: JS numbers are IEEE 754 doubles (I-JSON, RFC 7493 §2.2). */
+  public static final long MAX_SAFE_INTEGER = 9007199254740991L;
+
   /** Mirror of {@code generateCanonicalJSON}: recursive key sort + compact JSON.stringify. */
   public static String canonical(Object value) {
     StringBuilder sb = new StringBuilder(256);
-    writeCanonical(sb, value);
+    writeCanonical(sb, value, false);
     return sb.toString();
   }
 
+  /** {@link #canonical}, and finite Double/Float too: for content that is parsed, never signed, such as a
+   *  collection's. Every number reads back as the same value in TS, Java and Swift. */
+  public static String write(Object value) {
+    StringBuilder sb = new StringBuilder(256);
+    writeCanonical(sb, value, true);
+    return sb.toString();
+  }
+
+  /** No half a character: every surrogate is one of a pair. Swift strings cannot hold anything else. */
+  public static boolean isWellFormed(String s) {
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (Character.isHighSurrogate(c) && i + 1 < s.length() && Character.isLowSurrogate(s.charAt(i + 1))) i++;
+      else if (Character.isSurrogate(c)) return false;
+    }
+    return true;
+  }
+
   @SuppressWarnings("unchecked")
-  private static void writeCanonical(StringBuilder sb, Object v) {
+  private static void writeCanonical(StringBuilder sb, Object v, boolean fractions) {
     if (v == null) {
       sb.append("null");
     } else if (v instanceof Map) {
@@ -59,7 +81,7 @@ public final class Json {
         if (i > 0) sb.append(',');
         writeString(sb, keys.get(i));
         sb.append(':');
-        writeCanonical(sb, m.get(keys.get(i)));
+        writeCanonical(sb, m.get(keys.get(i)), fractions);
       }
       sb.append('}');
     } else if (v instanceof List) {
@@ -67,7 +89,7 @@ public final class Json {
       sb.append('[');
       for (int i = 0; i < a.size(); i++) {
         if (i > 0) sb.append(',');
-        writeCanonical(sb, a.get(i));
+        writeCanonical(sb, a.get(i), fractions);
       }
       sb.append(']');
     } else if (v instanceof String) {
@@ -77,6 +99,12 @@ public final class Json {
     } else if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte
         || v instanceof java.math.BigInteger) {
       sb.append(v.toString());
+    } else if ((v instanceof Double || v instanceof Float) && fractions) {
+      double d = ((Number) v).doubleValue();
+      if (!Double.isFinite(d)) throw new IllegalArgumentException("JSON has no " + d);
+      // A whole number as JS writes it ("3", not "3.0"); any other in a form that reads back as the same double.
+      boolean whole = d == Math.rint(d) && Math.abs(d) <= MAX_SAFE_INTEGER;
+      sb.append(whole ? Long.toString((long) d) : Double.toString(d));
     } else if (v instanceof Double || v instanceof Float) {
       throw new IllegalArgumentException(
           "canonical JSON: non-integer number not supported in signed payloads: " + v);
@@ -85,11 +113,15 @@ public final class Json {
     }
   }
 
-  /** ECMAScript {@code QuoteJSONString} escaping (forward slash NOT escaped). */
+  /** ECMAScript {@code QuoteJSONString} escaping (forward slash NOT escaped). Half a character (a surrogate
+   *  without its pair) is escaped as JS writes it: raw, UTF-8 would turn it into "?". */
   private static void writeString(StringBuilder sb, String s) {
     sb.append('"');
     for (int i = 0; i < s.length(); i++) {
       char c = s.charAt(i);
+      boolean paired =
+          Character.isHighSurrogate(c) ? i + 1 < s.length() && Character.isLowSurrogate(s.charAt(i + 1))
+              : !Character.isLowSurrogate(c) || i > 0 && Character.isHighSurrogate(s.charAt(i - 1));
       switch (c) {
         case '"': sb.append("\\\""); break;
         case '\\': sb.append("\\\\"); break;
@@ -99,7 +131,7 @@ public final class Json {
         case '\r': sb.append("\\r"); break;
         case '\t': sb.append("\\t"); break;
         default:
-          if (c < 0x20) {
+          if (c < 0x20 || !paired) {
             sb.append("\\u");
             for (int shift = 12; shift >= 0; shift -= 4) sb.append("0123456789abcdef".charAt((c >> shift) & 0xf));
           } else {
@@ -239,7 +271,16 @@ public final class Json {
       }
       String num = s.substring(start, pos);
       if (num.isEmpty()) throw err("invalid number");
-      return fractional ? (Object) Double.valueOf(num) : (Object) Long.valueOf(num);
+      if (!fractional) {
+        try {
+          return Long.valueOf(num);
+        } catch (NumberFormatException tooLong) {
+          // past Long: JS writes whole numbers up to 1e21 in digits; read as the double JS holds
+        }
+      }
+      Double d = Double.valueOf(num);
+      if (d.isInfinite()) throw err("number out of range");
+      return d;
     }
 
     char peek() {

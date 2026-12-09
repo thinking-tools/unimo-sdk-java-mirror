@@ -335,7 +335,8 @@
   "kv": {
     "serializedB64": "eyJncmVldGluZyI6ImhlbGxvIiwiY291bnQiOjQyfQ==",
     "greeting": "hello",
-    "count": 42
+    "count": 42,
+    "valuesB64": "eyJpbnQiOjQyLCJuZWdhdGl2ZSI6LTcsInNhZmVNYXgiOjkwMDcxOTkyNTQ3NDA5OTEsInNhZmVNaW4iOi05MDA3MTk5MjU0NzQwOTkxLCJtc1RpbWVzdGFtcCI6MTc2NTE5NTIwMDAwMCwiZnJhY3Rpb24iOjEuNSwidGVudGgiOjAuMSwic21hbGwiOjFlLTcsInRpbmllc3QiOjVlLTMyNCwidGV4dCI6Ikdyw7zDn2UsIOaXpeacrCwg8J+YgCIsImVzY2FwZXMiOiJxdW90ZSBcIiBiYWNrc2xhc2ggXFwgbmV3bGluZSBcbiB0YWIgXHQgbnVsIFx1MDAwMCBkZWwgfyIsInllcyI6dHJ1ZSwibm8iOmZhbHNlLCJub3RoaW5nIjpudWxsLCJlbXB0eSI6IiIsImVtcHR5TGlzdCI6W10sImVtcHR5T2JqZWN0Ijp7fSwibmVzdGVkIjp7Imxpc3QiOlsxLDIuMjUsIngiLG51bGwsW3RydWVdLHsiZGVlcCI6LTAuNX1dLCLDvG7Dr2NvZGUga2V5IPCfmIAiOiJ2In19"
   },
   "collectionBlob": {
     "blobB64": "PAAAAHsiZXBvY2giOjAsInZlcnNpb24iOjMsImNyZWF0ZWRCeUlkIjoiYWJjIiwiYXJjaGl2ZWQiOmZhbHNlfXsiZ3JlZXRpbmciOiJoZWxsbyIsImNvdW50Ijo0Mn0=",

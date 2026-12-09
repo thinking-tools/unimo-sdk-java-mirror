@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -25,11 +26,13 @@ public final class Validators {
       Pattern.compile("^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\\.[a-zA-Z]{2,}$");
   private static final Pattern VAULT_NAME = Pattern.compile("^[\\x20-\\x7E]+$");
   private static final Pattern RESERVED_SUBSTR = Pattern.compile("(official|verified|staff|support|admin)", Pattern.CASE_INSENSITIVE);
-  private static final String[] RESERVED_PREFIXES = {"admin", "mod", "support", "staff", "system", "official"};
+  /** "mod" only as a word of its own, so "model" and "modern" stay free. */
+  private static final Pattern RESERVED_PREFIX =
+      Pattern.compile("^(admin|support|staff|system|official|moderator|mod(?![a-z]))");
 
   private static final Set<String> RESERVED_USERNAMES =
       Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-          Consts.RECOVERY_DEVICE_NAME,
+          Consts.RECOVERY_DEVICE_NAME.toLowerCase(Locale.ROOT), // compared with the name in lower case
           "admin", "administrator", "root", "system", "sysadmin", "moderator", "mod", "superuser",
           "operator", "webmaster", "host", "owner", "founder", "creator",
           "support", "help", "helpdesk", "service", "customer-service", "staff", "team", "official",
@@ -46,9 +49,10 @@ public final class Validators {
           "billing", "invoice", "receipt")));
 
   private static boolean isAccountNameReserved(String accountName) {
-    String n = accountName.toLowerCase().trim();
+    // Locale.ROOT: in a Turkish locale "ADMIN" lower-cases to "admın" and would pass
+    String n = accountName.toLowerCase(Locale.ROOT).trim();
     if (RESERVED_USERNAMES.contains(n)) return true;
-    for (String p : RESERVED_PREFIXES) if (n.startsWith(p)) return true;
+    if (RESERVED_PREFIX.matcher(n).find()) return true;
     return RESERVED_SUBSTR.matcher(n).find();
   }
 
@@ -80,10 +84,10 @@ public final class Validators {
     return t.length() >= 3 && t.length() <= 128 && VAULT_NAME.matcher(t).matches();
   }
 
+  /** The name as given, not trimmed: it is stored as given, so " notes" must not pass as "notes". */
   public static boolean isValidCollectionName(String name) {
     if (name == null) return false;
-    String t = name.trim();
-    return t.length() >= 1 && t.length() <= 64 && NAME_CHARS.matcher(t).matches();
+    return name.length() >= 1 && name.length() <= 64 && NAME_CHARS.matcher(name).matches();
   }
 
   public static boolean isValidCollectionType(String type) {

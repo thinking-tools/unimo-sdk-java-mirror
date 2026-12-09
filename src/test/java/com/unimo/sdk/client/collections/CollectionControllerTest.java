@@ -80,13 +80,18 @@ class CollectionControllerTest {
     return c;
   }
 
-  /** A stored blob holding {@code key → value}, as the server would hand it out at {@code version}. */
+  /** A stored blob holding {@code key → value}, as the server would hand it out at {@code version}: a save built on the version before. */
   private static Tasker.DownloadResult blob(String key, Object value, int version) {
-    return blob("KV", key, value, version);
+    return blob("KV", key, value, version, version - 1);
   }
 
   private static Tasker.DownloadResult blob(String type, String key, Object value, int version) {
+    return blob(type, key, value, version, version - 1);
+  }
+
+  private static Tasker.DownloadResult blob(String type, String key, Object value, int version, int builtOn) {
     CollectionController scratch = CollectionController.createNew("c", type, null, "member");
+    scratch.setInitialVersion(builtOn);
     if (key != null) scratch.content().set(key, value);
     return new Tasker.DownloadResult("e", scratch.serialize(), version);
   }
@@ -111,6 +116,24 @@ class CollectionControllerTest {
   private static String codeOf(Throwable thrown) {
     Throwable cause = thrown instanceof CompletionException ? thrown.getCause() : thrown;
     return cause instanceof CodedException ? ((CodedException) cause).getCode() : String.valueOf(cause);
+  }
+
+  @Test
+  void aPullRefusesAnOldSaveHandedOutAsALaterVersionAndTakesOneBuiltOnWhatItHolds() {
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob("k", "mine", 5));
+    CollectionController c = collection(remote);
+    KVContent kv = c.load(NO_SOCKET, false).join();
+
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob("KV", "k", "old", 7, 2));
+    assertEquals("COLLECTION_ROLLBACK", codeOf(assertThrows(CompletionException.class, () -> c.pullIfNewer(7).join())));
+    assertEquals("mine", kv.get("k"));
+    assertEquals(5, c.getVersion());
+
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob("KV", "k", "theirs", 8, 5));
+    assertTrue(c.pullIfNewer(8).join());
+    assertEquals("theirs", kv.get("k"));
+    assertEquals(8, c.getVersion());
   }
 
   @Test

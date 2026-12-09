@@ -183,6 +183,10 @@ public final class ConformanceRunner {
     eq("kv.greeting", str(kvv, "greeting"), (String) kvc.get("greeting"));
     eq("kv.count", "42", String.valueOf(((Number) kvc.get("count")).intValue()));
     eq("kv.roundTrip", "hello", (String) KVContent.deserialize(kvc.serialize()).get("greeting"));
+    // Every kind of value a collection holds, as TS wrote it: read and written back here, TS reads the same.
+    byte[] tsValues = Helpers.fromBase64(str(kvv, "valuesB64"));
+    eq("kv.values", String.valueOf(asRead(Json.parse(Helpers.fromUtf8(tsValues)))),
+        String.valueOf(asRead(Json.parse(Helpers.fromUtf8(KVContent.deserialize(tsValues).serialize())))));
 
     Map<String, Object> cb = map(v, "collectionBlob");
     byte[] blob = Helpers.fromBase64(str(cb, "blobB64"));
@@ -198,6 +202,20 @@ public final class ConformanceRunner {
   }
 
   // ── assertions + map helpers ──
+
+  /** {@code value} as JS reads it: one kind of number, and no order of keys. */
+  private static Object asRead(Object value) {
+    if (value instanceof Number) return ((Number) value).doubleValue();
+    if (value instanceof List) {
+      List<Object> out = new java.util.ArrayList<>();
+      for (Object item : (List<?>) value) out.add(asRead(item));
+      return out;
+    }
+    if (!(value instanceof Map)) return value;
+    Map<String, Object> out = new java.util.TreeMap<>();
+    for (Map.Entry<?, ?> e : ((Map<?, ?>) value).entrySet()) out.put((String) e.getKey(), asRead(e.getValue()));
+    return out;
+  }
   private static void eq(String name, String expected, String actual) {
     if (expected.equals(actual)) {
       pass++;

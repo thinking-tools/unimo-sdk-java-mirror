@@ -28,6 +28,8 @@ final class StandInGateway {
   volatile Map<String, Object> quota;
   /** Whether an upload is refused as one the plan has no room for. */
   volatile boolean storageFull;
+  /** The page a billing checkout or portal request is answered with. */
+  volatile Object billingUrl;
   /** Whether a one-piece upload is kept, to be downloaded again. */
   volatile boolean keepUploads;
   /** Downloads of kept files answered. */
@@ -38,6 +40,10 @@ final class StandInGateway {
   volatile Runnable onNextPut;
   /** When not 0: the next manifest PUT is answered as taken under this version, and not kept. */
   volatile int answerNextPutWith;
+  /** When set: the next manifest PUT is kept, then answered 503, as a proxy that timed out after the gateway committed. */
+  volatile boolean loseNextPutAnswer;
+  /** Every request, as "METHOD /path". */
+  final List<String> requests = new CopyOnWriteArrayList<>();
   private final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
   /** Bytes a download is answered with, by path under /api/storage/; a file's head path also has its chunk count. */
   final Map<String, byte[]> files = new ConcurrentHashMap<>();
@@ -49,6 +55,7 @@ final class StandInGateway {
     server.createContext(
         "/",
         exchange -> {
+          requests.add(exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath());
           byte[] file = "GET".equals(exchange.getRequestMethod()) ? files.get(exchange.getRequestURI().getPath()) : null;
           if (file != null) {
             downloads.incrementAndGet();
@@ -125,6 +132,16 @@ final class StandInGateway {
       refreshed.put("quota", quota);
       return refreshed;
     }
+    if (path.startsWith("/api/billing/")) {
+      Map<String, Object> page = answer(200, true);
+      page.put("url", billingUrl);
+      return page;
+    }
+    if (path.startsWith("/api/storage/") && method.equals("DELETE")) {
+      Map<String, Object> trashed = answer(200, true);
+      trashed.putAll(Json.obj("trashedAt", 1L, "expiresAt", 2L, "retentionDays", 30L, "blobsAffected", 1L, "bytesAffected", 1L));
+      return trashed;
+    }
     if (path.startsWith("/api/storage/")) return storageFull ? answer(402, false) : stored(201, 1);
     if (method.equals("GET")) {
       // Version n is manifests[n - 1]. Without `after`: the latest only.
@@ -162,6 +179,10 @@ final class StandInGateway {
       return behind;
     }
     manifests.add(update);
+    if (loseNextPutAnswer) {
+      loseNextPutAnswer = false;
+      return answer(503, false);
+    }
     return stored(200, version + 1);
   }
 

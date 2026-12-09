@@ -2,6 +2,8 @@ package com.unimo.sdk.client;
 
 import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.shared.Json;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -51,6 +53,19 @@ public final class Billing {
     if (!resp.ok() || !Boolean.TRUE.equals(b.get("ok")) || b.get("url") == null) {
       throw new CodedException(op + " failed: " + resp.status + " " + b.get("error"), "BILLING_FAILED");
     }
+    if (!isHttps(b.get("url"))) throw new CodedException(op + ": not an https url", "BILLING_FAILED");
     return (String) b.get("url");
+  }
+
+  /** The app hands the page to the platform browser, where a javascript:, file: or intent: URL from a
+   *  compromised gateway would run code or open another app: https only. */
+  private static boolean isHttps(Object url) {
+    if (!(url instanceof String)) return false;
+    try {
+      URI uri = new URI((String) url);
+      return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null;
+    } catch (URISyntaxException e) {
+      return false; // not a URL at all: refused by the caller like any other
+    }
   }
 }

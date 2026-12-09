@@ -11,6 +11,7 @@ import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -78,6 +79,17 @@ class TaskerDownloadTest {
   void refusesAWholeFileServedAsAHead() {
     serve(seal("a small file", Consts.AAD_BLOB), 2);
     assertEquals("DECRYPTION_FAILED", refusal());
+  }
+
+  @Test
+  void requestsNoChunkWhoseIdHashNameCannotMake() {
+    // Any member can seal a head: an id like "../.." would aim this device's token at another path.
+    for (Object id : new Object[] {"../../other", ids[0] + "/../x", ids[0] + "?v=1", ids[0].toUpperCase(Locale.ROOT), "", 7L, null}) {
+      serve(seal(Json.canonical(Json.obj("v", Consts.HEAD_BLOB_SCHEMA_VERSION, "size", 6, "chunks", Arrays.asList(id))), Consts.AAD_HEAD), 1);
+      int before = gateway.requests.size();
+      assertEquals("HEAD_FORMAT", refusal(), String.valueOf(id));
+      assertEquals(1, gateway.requests.size() - before, String.valueOf(id)); // the head only
+    }
   }
 
   /** Answers the file with {@code body} as a file of {@code count} chunks, and chunk i of the head with {@code answers[i]}. */

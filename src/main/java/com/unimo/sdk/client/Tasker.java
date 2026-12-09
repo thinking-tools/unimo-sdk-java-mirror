@@ -24,6 +24,7 @@ import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * Port of the upload/download core of {@code sdk/ts/src_ts/client/Tasker.ts} (storage-v2).
@@ -47,6 +48,9 @@ public final class Tasker {
   private static final long MAX_BUSY_WAIT_MS = 5_000;
   private static final long MAX_RATE_LIMIT_WAIT_MS = 60_000;
   private static final String OCTET = "application/octet-stream";
+  /** What {@link CryptoUtils#hashName} makes: the only id a head may name for a chunk, and so the only one that
+   *  goes into a URL. Any member can seal a head, and {@code ../} in one would send this device's token elsewhere. */
+  private static final Pattern CHUNK_ID = Pattern.compile("[0-9a-f]{64}");
   private static final ExecutorService POOL =
       Executors.newCachedThreadPool(
           r -> {
@@ -445,6 +449,12 @@ public final class Tasker {
     }
     @SuppressWarnings("unchecked")
     List<String> chunkIds = (List<String>) listed;
+    for (int i = 0; i < chunkIds.size(); i++) {
+      Object id = ((List<?>) listed).get(i);
+      if (!(id instanceof String) || !CHUNK_ID.matcher((String) id).matches()) {
+        throw new CodedException("The head names no chunk " + i, "HEAD_FORMAT");
+      }
+    }
 
     List<byte[]> chunks =
         inTurns(

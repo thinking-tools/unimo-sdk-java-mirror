@@ -25,6 +25,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -77,6 +78,10 @@ public final class VaultController {
   /** Run when an update here had to take in a manifest another device committed first. Nothing else
    *  announces that one: its frame finds the version already held. Wired by {@link Tasker#hookVault}. */
   volatile Runnable onAdopted;
+  /** Told when the gateway is caught handing out what no member wrote: a manifest no manager of this device
+   *  signed, or a collection older than one this device holds. What was asked for fails with the same error.
+   *  Wired by {@link Account#onUntrusted}. */
+  volatile Consumer<CodedException> onUntrusted;
 
   /** Observable list of this vault's collections (decrypted from the manifest at unlock). Listeners
    *  run inside the update that changed the list: they must not wait for another update of this vault. */
@@ -305,6 +310,13 @@ public final class VaultController {
     return result;
   }
 
+  /** {@code err}, told to {@link #onUntrusted} first: for a refusal the caller throws. */
+  public CodedException untrusted(CodedException err) {
+    Consumer<CodedException> listener = onUntrusted;
+    if (listener != null) listener.accept(err);
+    return err;
+  }
+
   /** Apply {@code change} to the held manifest and put it: see {@link #applyAndPut}. */
   private CompletableFuture<Void> saveUpdate(BooleanSupplier change) {
     return exclusive(() -> applyAndPut(change, 0));
@@ -360,7 +372,7 @@ public final class VaultController {
                 int version = intOr(answer.get("version"), 0);
                 // Versions are the server's numbers: one not above the base would let an older manifest follow it.
                 if (version <= base.version) {
-                  throw new CodedException("Manifest update answered as version " + version, "MANIFEST_UNTRUSTED");
+                  throw untrusted(new CodedException("Manifest update answered as version " + version, "MANIFEST_UNTRUSTED"));
                 }
                 synchronized (lock) {
                   vaultManifest = signed;
@@ -455,7 +467,8 @@ public final class VaultController {
               ManifestResult trusted = from;
               for (ManifestResult next : chain) {
                 if (!Validators.follows(trusted.vault, trusted.version, next.vault, next.version)) {
-                  throw new CodedException("The server sent a manifest no manager of this device signed", "MANIFEST_UNTRUSTED");
+                  throw untrusted(
+                      new CodedException("The server sent a manifest no manager of this device signed", "MANIFEST_UNTRUSTED"));
                 }
                 trusted = next;
               }
@@ -676,6 +689,10 @@ public final class VaultController {
     if (!Validators.validateDeviceName(memberName)) {
       throw new CodedException("Invalid member name", "INVALID_MEMBER_NAME");
     }
+    // Half a character (a surrogate without its pair) makes the Swift SDK refuse the whole member list.
+    if (privateNote != null && !Json.isWellFormed(privateNote)) {
+      throw new CodedException("Invalid private note", "INVALID_PRIVATE_NOTE");
+    }
     String memberId = CryptoUtils.getMemberIdFromPubkey(Helpers.fromBase64(dsaPubkeyB64));
     long ts = System.currentTimeMillis();
     Map<String, Object> newSlot =
@@ -726,11 +743,13 @@ public final class VaultController {
     if (memberId.equals(activeMember.memberId)) {
       throw new CodedException("Cannot remove yourself", "REMOVE_SELF");
     }
+    if (Validators.getMemberFromMemberSlots(slots(), memberId) == null) {
+      throw new CodedException("Member not found", "MEMBER_NOT_FOUND");
+    }
     return saveUpdate(
             () -> {
-              if (Validators.getMemberFromMemberSlots(slots(), memberId) == null) {
-                throw new CodedException("Member not found", "MEMBER_NOT_FOUND");
-              }
+              // Gone from a newer manifest (a retry whose first answer was lost, or another manager was first): done.
+              if (Validators.getMemberFromMemberSlots(slots(), memberId) == null) return false;
               List<Object> newSlots = new ArrayList<>();
               for (Object s : slots()) if (!memberId.equals(((Map<?, ?>) s).get("memberId"))) newSlots.add(s);
               List<Map<String, Object>> newDetails = new ArrayList<>();
@@ -770,19 +789,15 @@ public final class VaultController {
     return out;
   }
 
-  private String encryptCollectionsList(byte[] key) {
-    List<Object> minimal = new ArrayList<>();
-    for (CollectionController c : collections.get()) minimal.add(c.minimalMap());
-    return encryptList(key, minimal);
-  }
-
   private static String encryptList(byte[] key, List<Object> minimal) {
     return Helpers.base64(AEAD.encrypt(key, Helpers.utf8(Json.canonical(minimal))));
   }
 
-  private void encryptAndUpdateCollectionsList() {
+  private void encryptAndUpdateCollectionsList(List<CollectionController> listed) {
     if (collectionsKey == null) throw new CodedException("Collections key not available", "NO_COLLECTIONS_KEY");
-    payload().put("collectionsEncrypted", encryptCollectionsList(collectionsKey));
+    List<Object> minimal = new ArrayList<>();
+    for (CollectionController c : listed) minimal.add(c.minimalMap());
+    payload().put("collectionsEncrypted", encryptList(collectionsKey, minimal));
   }
 
   /**
@@ -857,13 +872,13 @@ public final class VaultController {
     List<CollectionController> grown = new ArrayList<>(collections.get());
     grown.add(col);
     collections.set(grown);
-    encryptAndUpdateCollectionsList();
+    encryptAndUpdateCollectionsList(grown);
     return true;
   }
 
   private static void requireUnusedName(String name, Iterable<CollectionController> among) {
     for (CollectionController c : among) {
-      if (name.trim().equals(c.getName())) throw new CodedException("Collection name must be unique", "DUPLICATE_COLLECTION");
+      if (name.equals(c.getName())) throw new CodedException("Collection name must be unique", "DUPLICATE_COLLECTION");
     }
   }
 
@@ -878,12 +893,16 @@ public final class VaultController {
   }
 
   public CompletableFuture<Boolean> renameCollectionById(String colId, String newName) {
+    if (!Validators.isValidCollectionName(newName)) {
+      throw new CodedException("Invalid collection name", "INVALID_COLLECTION_NAME");
+    }
     return saveUpdate(
             () -> {
               CollectionController col = findCollection(colId);
               if (col == null) throw new CodedException("Collection not found", "COLLECTION_NOT_FOUND");
+              if (!newName.equals(col.getName())) requireUnusedName(newName, collections.get());
               col.setName(newName, activeMember.memberId);
-              encryptAndUpdateCollectionsList();
+              encryptAndUpdateCollectionsList(collections.get());
               return true;
             })
         .thenApply(x -> true);
@@ -893,31 +912,29 @@ public final class VaultController {
     if (!isManagerMember || collectionsKey == null) {
       throw new CodedException("Only manager members can remove collections", "NOT_MANAGER");
     }
-    // Soft-delete via Tasker (reauth-on-401). A blob already gone (NOT_FOUND) or already trashed
-    // (TRASHED) still gets pruned from the manifest.
-    return tasker
-        .delete(this, colId)
-        .exceptionally(
-            err -> {
-              if (isAlreadyGone(err)) return null;
-              throw err instanceof RuntimeException ? (RuntimeException) err : new CompletionException(err);
+    // Unlisted first, then trashed: a refused update leaves the collection listed over its blob, as it was.
+    // Once the update is taken, the merge it ends with disposes the controller.
+    return saveUpdate(
+            () -> {
+              List<CollectionController> kept = new ArrayList<>(collections.get());
+              if (!kept.removeIf(c -> colId.equals(c.getId()))) return false; // not listed (any more): another device was first
+              encryptAndUpdateCollectionsList(kept);
+              return true;
             })
+        // Soft-delete via Tasker (reauth-on-401). A blob already gone (NOT_FOUND) or trashed (TRASHED) is what was asked for.
+        // shortcut: a blob whose delete fails stays in storage, counted against the plan; a sweep of blobs no
+        // manifest lists would reclaim it.
         .thenCompose(
             x ->
-                saveUpdate(
-                    () -> {
-                      // Disposed only now that it is gone: a collection whose delete failed stays in the list and must still save.
-                      List<CollectionController> kept = new ArrayList<>();
-                      for (CollectionController c : collections.get()) {
-                        if (colId.equals(c.getId())) c.dispose();
-                        else kept.add(c);
-                      }
-                      if (kept.size() == collections.get().size()) return false; // not listed (any more)
-                      collections.set(kept);
-                      encryptAndUpdateCollectionsList();
-                      return true;
-                    }))
-        .thenApply(x -> true);
+                tasker
+                    .delete(this, colId)
+                    .handle(
+                        (deleted, err) -> {
+                          if (err != null && !isAlreadyGone(err)) {
+                            System.err.println("[Vault] collection unlisted, its blob not deleted: " + colId + ": " + err);
+                          }
+                          return true;
+                        }));
   }
 
   private static boolean isAlreadyGone(Throwable err) {

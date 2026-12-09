@@ -62,6 +62,14 @@ public final class Account {
     };
   }
 
+  /** Called, from an SDK thread, when the gateway is caught handing out what no member wrote: {@code
+   *  MANIFEST_UNTRUSTED} (a manifest no manager signed) or {@code COLLECTION_ROLLBACK} (a collection older than
+   *  the one this device holds). What was asked for fails with the same error. It may run inside the pull that
+   *  caught it, under the collection's lock: it must not block. */
+  public void onUntrusted(Consumer<CodedException> callback) {
+    vault.onUntrusted = callback;
+  }
+
   public VaultController vault() {
     return vault;
   }
