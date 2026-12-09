@@ -68,6 +68,17 @@ public final class Json {
     return true;
   }
 
+  /** The 66 Unicode noncharacters (U+FDD0..U+FDEF, and U+nFFFE/U+nFFFF on every plane),
+   *  forbidden in I-JSON strings and object keys (RFC 7493 §2.1). */
+  public static boolean hasNoncharacter(String s) {
+    for (int i = 0; i < s.length(); ) {
+      int cp = s.codePointAt(i);
+      if ((cp >= 0xFDD0 && cp <= 0xFDEF) || (cp & 0xFFFF) >= 0xFFFE) return true;
+      i += Character.charCount(cp);
+    }
+    return false;
+  }
+
   @SuppressWarnings("unchecked")
   private static void writeCanonical(StringBuilder sb, Object v, boolean fractions) {
     if (v == null) {
@@ -160,11 +171,29 @@ public final class Json {
     return (Map<String, Object>) v;
   }
 
+  /** {@link #parseObject}, rejecting duplicate object keys at any depth (RFC 7493 §2.3). */
+  @SuppressWarnings("unchecked")
+  public static Map<String, Object> parseObjectStrict(String text) {
+    Parser p = new Parser(text, true);
+    p.skipWs();
+    Object v = p.value();
+    p.skipWs();
+    if (p.pos != text.length()) throw new IllegalArgumentException("trailing content at " + p.pos);
+    if (!(v instanceof Map)) throw new IllegalArgumentException("expected JSON object");
+    return (Map<String, Object>) v;
+  }
+
   private static final class Parser {
     final String s;
+    final boolean rejectDuplicates;
     int pos;
 
-    Parser(String s) { this.s = s; }
+    Parser(String s) { this(s, false); }
+
+    Parser(String s, boolean rejectDuplicates) {
+      this.s = s;
+      this.rejectDuplicates = rejectDuplicates;
+    }
 
     void skipWs() {
       while (pos < s.length()) {
@@ -195,6 +224,7 @@ public final class Json {
       while (true) {
         skipWs();
         String k = string();
+        if (rejectDuplicates && m.containsKey(k)) throw err("duplicate key: " + k);
         skipWs();
         if (s.charAt(pos++) != ':') throw err("expected ':'");
         skipWs();

@@ -5,6 +5,10 @@ import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -85,15 +89,44 @@ public final class KVContent {
     if (initial != null) data.set(new LinkedHashMap<>(initial));
   }
 
-  @SuppressWarnings("unchecked")
   public static KVContent deserialize(byte[] bytes) {
     if (bytes.length == 0) return new KVContent();
-    return new KVContent((Map<String, Object>) Json.parse(Helpers.fromUtf8(bytes)));
+    if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+      throw new CodedException("Collection content must not start with a UTF-8 BOM", "BAD_JSON");
+    }
+    String text;
+    try {
+      text =
+          StandardCharsets.UTF_8
+              .newDecoder()
+              .onMalformedInput(CodingErrorAction.REPORT)
+              .onUnmappableCharacter(CodingErrorAction.REPORT)
+              .decode(ByteBuffer.wrap(bytes))
+              .toString();
+    } catch (CharacterCodingException e) {
+      throw new CodedException("Collection content is not valid UTF-8", "BAD_JSON");
+    }
+    Map<String, Object> parsed;
+    try {
+      parsed = Json.parseObjectStrict(text);
+    } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+      throw new CodedException("Invalid collection JSON: " + e.getMessage(), "BAD_JSON");
+    }
+    String why = unsaveable(parsed, Collections.newSetFromMap(new IdentityHashMap<>()));
+    if (why != null) {
+      throw new CodedException("Collection content holds " + why, "BAD_JSON");
+    }
+    return new KVContent(parsed);
   }
 
-  /** Serialize the map to a JSON object (UTF-8). Order-free: the blob is parsed, never hashed. */
+  /** Serialize the map to an I-JSON object (UTF-8). Order-free: the blob is parsed, never hashed. */
   public synchronized byte[] serialize() {
-    return Helpers.utf8(Json.write(data.get()));
+    Map<String, Object> snapshot = data.get();
+    String why = unsaveable(snapshot, Collections.newSetFromMap(new IdentityHashMap<>()));
+    if (why != null) {
+      throw new CodedException("Collection content holds " + why, "UNSAVEABLE_VALUE");
+    }
+    return Helpers.utf8(Json.write(snapshot));
   }
 
   public synchronized Object get(String key) {
@@ -122,7 +155,8 @@ public final class KVContent {
       if (op.kind == Op.Kind.DELETE) continue;
       if (op.kind == Op.Kind.SET) validateKey(op.key);
       Set<Object> path = Collections.newSetFromMap(new IdentityHashMap<>());
-      String why = Json.isWellFormed(op.key) ? unsaveable(op.value, path) : "half a character";
+      String keyIssue = stringIssue(op.key);
+      String why = keyIssue != null ? keyIssue : unsaveable(op.value, path);
       if (why != null) {
         throw new CodedException(
             "Key \"" + op.key + "\" holds " + why + ", which a save would not carry as it is", "UNSAVEABLE_VALUE");
@@ -241,16 +275,22 @@ public final class KVContent {
     return out;
   }
 
+  private static String stringIssue(String s) {
+    if (!Json.isWellFormed(s)) return "half a character";
+    return Json.hasNoncharacter(s) ? "a Unicode noncharacter" : null;
+  }
+
   /**
    * What in {@code value} a save would not carry to every SDK as it is, or null. What passes is I-JSON (RFC
    * 7493), which the TS, Java and Swift SDKs all read alike: null, booleans, strings without half a character
-   * (a surrogate without its pair, which UTF-8 cannot hold), finite numbers within +-(2^53 - 1) (JS holds no
-   * more exactly: store a larger one as a string), and lists and string-keyed maps of these.
+   * (a surrogate without its pair, which UTF-8 cannot hold) or Unicode noncharacters (U+FDD0..U+FDEF,
+   * U+nFFFE/U+nFFFF), finite numbers within +-(2^53 - 1) (JS holds no more exactly: store a larger one as a
+   * string), and lists and string-keyed maps of these.
    * {@code path} holds the containers {@code value} is inside of, to find a cycle.
    */
   private static String unsaveable(Object v, Set<Object> path) {
     if (v == null || v instanceof Boolean) return null;
-    if (v instanceof String) return Json.isWellFormed((String) v) ? null : "half a character";
+    if (v instanceof String) return stringIssue((String) v);
     if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
       long n = ((Number) v).longValue();
       return n >= -Json.MAX_SAFE_INTEGER && n <= Json.MAX_SAFE_INTEGER ? null : n + " (beyond 2^53 - 1: store it as a string)";
@@ -266,7 +306,8 @@ public final class KVContent {
     if (v instanceof Map) {
       for (Object key : ((Map<?, ?>) v).keySet()) {
         if (!(key instanceof String)) return "a key that is not a string";
-        if (!Json.isWellFormed((String) key)) return "half a character";
+        String keyIssue = stringIssue((String) key);
+        if (keyIssue != null) return keyIssue;
       }
       items = ((Map<?, ?>) v).values();
     } else {

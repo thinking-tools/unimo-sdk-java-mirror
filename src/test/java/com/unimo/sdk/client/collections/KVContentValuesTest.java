@@ -75,17 +75,72 @@ class KVContentValuesTest {
   }
 
   @Test
-  void writesHalfACharacterAnotherDeviceSentAsJsDoes() {
-    // Refused when set here; one that came from another device goes back as it came, not as "?".
-    KVContent kv = KVContent.deserialize(Helpers.utf8("{\"k\":\"a\\ud83d\"}"));
-    assertEquals("{\"k\":\"a\\ud83d\"}", Helpers.fromUtf8(kv.serialize()));
+  void writesPairedSurrogateAsUtf8AndRefusesNonIJsonOnSerialize() {
     String emoji = new String(Character.toChars(0x1F600));
     assertEquals("\"" + emoji + "\"", Json.write(emoji)); // a pair stays as it is
+    for (Object bad : new Object[] {Double.NaN, 9007199254740992L, "a" + HALF, "a\uFFFE"}) {
+      KVContent kv = new KVContent(Collections.singletonMap("k", bad)); // bypassed past set
+      assertEquals("UNSAVEABLE_VALUE", assertThrows(CodedException.class, kv::serialize).getCode());
+    }
   }
 
   @Test
   void readsAWholeNumberPastLongAsTheDoubleJsHolds() {
     assertEquals(9.223372036854776E18, Json.parse("9223372036854775808"));
     assertThrows(IllegalArgumentException.class, () -> Json.parse("1e400"));
+  }
+
+  @Test
+  void refusesUnicodeNoncharactersInKeysValuesNestedKeysAndPatches() {
+    int[] nonchars = {0xFDD0, 0xFDEF, 0xFFFE, 0xFFFF, 0x1FFFE, 0x10FFFF};
+    for (int cp : nonchars) {
+      String bad = "x" + new String(Character.toChars(cp));
+      KVContent kv = new KVContent();
+      kv.set("k", Json.obj("a", 1L));
+      assertEquals("UNSAVEABLE_VALUE", assertThrows(CodedException.class, () -> kv.set(bad, 1L)).getCode());
+      assertEquals("UNSAVEABLE_VALUE", assertThrows(CodedException.class, () -> kv.set("v", bad)).getCode());
+      assertEquals("UNSAVEABLE_VALUE", assertThrows(CodedException.class, () -> kv.set("v", Collections.singletonList(bad))).getCode());
+      assertEquals("UNSAVEABLE_VALUE", assertThrows(CodedException.class, () -> kv.set("v", Collections.singletonMap(bad, 1L))).getCode());
+      assertEquals("UNSAVEABLE_VALUE", assertThrows(CodedException.class, () -> kv.patch("k", Json.obj("b", bad))).getCode());
+      assertEquals(Collections.singletonMap("k", Json.obj("a", 1L)), kv.data.get());
+    }
+  }
+
+  @Test
+  void deserializeRejectsBomInvalidUtf8NonObjectAndDuplicateKeys() {
+    byte[] body = Helpers.utf8("{\"a\":1}");
+    byte[] withBom = Helpers.concat(new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF}, body);
+    byte[] badUtf8 = new byte[] {0x7B, 0x22, (byte) 0xFF, 0x22, 0x3A, 0x31, 0x7D};
+    String emoji = new String(Character.toChars(0x1F600));
+    byte[][] invalid = {
+      withBom,
+      badUtf8,
+      Helpers.utf8("[1]"),
+      Helpers.utf8("null"),
+      Helpers.utf8("\"hi\""),
+      Helpers.utf8("{"),
+      Helpers.utf8("{\"a\":1,\"a\":2}"),
+      Helpers.utf8("{\"a\":1,\"\\u0061\":2}"),
+      Helpers.utf8("{\"" + emoji + "\":1,\"\\ud83d\\ude00\":2}"),
+      Helpers.utf8("{\"outer\":[{\"x\":1,\"x\":2}]}"),
+      Helpers.utf8("{\"k\":\"a\\ud83d\"}"),
+      Helpers.utf8("{\"a\\ud83d\":1}"),
+      Helpers.utf8("{\"k\":\"a\\ufffe\"}"),
+      Helpers.utf8("{\"k\":\"a\\ufdd0\"}"),
+      Helpers.utf8("{\"k\":\"a\\ud83f\\udffe\"}"),
+      Helpers.utf8("{\"k\":\"a\uFFFF\"}"),
+      Helpers.utf8("{\"a\\ufffe\":1}"),
+      Helpers.utf8("{\"n\":9007199254740992}"),
+      Helpers.utf8("{\"n\":-9007199254740992}"),
+      Helpers.utf8("{\"n\":1e21}"),
+      Helpers.utf8("{\"n\":1e400}"),
+      Helpers.utf8("{\"n\":9223372036854775808}"),
+    };
+    for (byte[] raw : invalid) {
+      CodedException err = assertThrows(CodedException.class, () -> KVContent.deserialize(raw));
+      assertEquals("BAD_JSON", err.getCode());
+    }
+    KVContent ok = KVContent.deserialize(Helpers.utf8("{\"a\":\"a\",\"list\":[{\"x\":1},{\"x\":2}]}"));
+    assertEquals("a", ok.get("a"));
   }
 }
