@@ -21,6 +21,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
@@ -339,7 +340,7 @@ public final class Tasker {
     if (r.status == 401) throw new CodedException("Unauthorized", "UNAUTHORIZED");
     if (r.status == 402) throw storageFull();
     if (r.status == 409) throw new CodedException("File is trashed", "TRASHED");
-    throw new CodedException("head PUT failed: " + r.status, "HEAD_PUT_FAILED");
+    throw new CodedException("head PUT failed: " + r.status, "HTTP_" + r.status);
   }
 
   /** 402: the plan has no room for these bytes. By the status, so a gateway that still answers with
@@ -398,9 +399,10 @@ public final class Tasker {
                         stale.set(true);
                         return;
                       }
+                      if (r.status == 401) throw new CodedException("Unauthorized", "UNAUTHORIZED");
                       if (r.status == 402) throw storageFull();
                       if (r.status == 410) throw new CodedException("File is trashed", "TRASHED");
-                      throw new CodedException("chunk PUT failed: " + r.status, "CHUNK_PUT_FAILED");
+                      throw new CodedException("chunk PUT failed: " + r.status, "HTTP_" + r.status);
                     });
           },
           stale::get);
@@ -416,8 +418,10 @@ public final class Tasker {
         Map<String, Object> j = commit.jsonObject();
         return new UploadResult(((Number) j.get("version")).intValue(), (String) j.get("etag"), data.length, totalChunks);
       }
+      if (commit.status == 401) throw new CodedException("Unauthorized", "UNAUTHORIZED");
       if (commit.status == 402) throw storageFull();
-      if (commit.status != 412) throw new CodedException("head commit failed: " + commit.status, "HEAD_PUT_FAILED");
+      if (commit.status == 409) throw new CodedException("File is trashed", "TRASHED");
+      if (commit.status != 412) throw new CodedException("head commit failed: " + commit.status, "HTTP_" + commit.status);
       // 412: the head moved, or the commit would not be issued probe.nextVersion → probe again
     }
     throw new CodedException("Multi-chunk upload CAS failed after retries", "CAS_FAILED");
@@ -429,7 +433,7 @@ public final class Tasker {
     ApiClient.ApiResponse head = headSend(v, "GET", fileId, null, Collections.emptyMap());
     if (head.status == 404) throw new CodedException("Not found", "NOT_FOUND");
     if (head.status == 410) throw new CodedException("File is trashed", "TRASHED");
-    if (!head.ok()) throw new CodedException("GET failed: " + head.status, "GET_FAILED");
+    if (!head.ok()) throw new CodedException("GET failed: " + head.status, "HTTP_" + head.status);
 
     int chunkCount = headerInt(head, Consts.HEADER_CHUNK_COUNT, 0);
     int version = headerInt(head, Consts.HEADER_STORAGE_VERSION, 0);
@@ -464,7 +468,7 @@ public final class Tasker {
               return authedSend(v, "GET", chunkUrl(v, fileId, version, chunkId), null, Collections.emptyMap())
                   .thenApply(
                       r -> {
-                        if (!r.ok()) throw new CodedException("chunk GET failed: " + r.status, "CHUNK_GET_FAILED");
+                        if (!r.ok()) throw new CodedException("chunk GET failed: " + r.status, "HTTP_" + r.status);
                         if (!CryptoUtils.hashName(r.body).equals(chunkId)) {
                           throw new CodedException("Chunk " + i + " is not the one the head names", "CHUNK_MISMATCH");
                         }
@@ -508,29 +512,68 @@ public final class Tasker {
   // ── HTTP helpers (blocking on the orchestration worker) ──
 
   /**
-   * Storage twin of {@link VaultController#invokeAuthed}: single 401→reauth→retry. Tokens expire
-   * after 2h while the WebSocket stays open, so without this every storage call 401s until
-   * re-unlock. {@code extra} is merged over fresh auth headers per attempt.
+   * Storage twin of {@link VaultController#invokeAuthed}: on 401 reauth via
+   * {@link VaultController#reauth(String)} and retry with the fresh token (at most one stale-token
+   * retry when another caller already rotated past the sent token, plus one real reauth). A
+   * transient reauth failure fails with {@code REAUTH_TRANSIENT} instead of surfacing raw 401.
+   * {@code extra} is merged over fresh auth headers per attempt.
    */
   private CompletableFuture<ApiClient.ApiResponse> authedSend(
       VaultController v, String method, String url, byte[] body, Map<String, String> extra) {
     return withReauth(
-        () -> {
-          Map<String, String> h = authHeaders(v);
+        v::getAuthToken,
+        token -> {
+          Map<String, String> h = authHeaders(v, token);
           h.putAll(extra);
           return ApiClient.send(method, url, body, OCTET, h, v);
         },
-        v::handleAuthError);
+        v::reauth);
   }
 
-  /** Pure retry policy: send; on 401 ask {@code reauth}; if it refreshed the token, send once more. */
+  /**
+   * Pure retry policy: send with the current token; on 401 ask {@code reauth} with the sent token
+   * and retry (at most one stale-token retry when another caller already rotated past the sent
+   * token, plus one real reauth). A {@link VaultController.ReauthOutcome#TRANSIENT} outcome fails
+   * the future with {@code REAUTH_TRANSIENT} so callers treat it as retryable rather than a
+   * permanent 401.
+   */
   static CompletableFuture<ApiClient.ApiResponse> withReauth(
-      Supplier<CompletableFuture<ApiClient.ApiResponse>> send, Supplier<CompletableFuture<Boolean>> reauth) {
-    return send.get()
+      Supplier<String> currentToken,
+      Function<String, CompletableFuture<ApiClient.ApiResponse>> send,
+      Function<String, CompletableFuture<VaultController.ReauthOutcome>> reauth) {
+    return withReauthAttempt(currentToken, send, reauth, false, false);
+  }
+
+  private static CompletableFuture<ApiClient.ApiResponse> withReauthAttempt(
+      Supplier<String> currentToken,
+      Function<String, CompletableFuture<ApiClient.ApiResponse>> send,
+      Function<String, CompletableFuture<VaultController.ReauthOutcome>> reauth,
+      boolean retriedStale,
+      boolean reauthed) {
+    String sentToken = currentToken.get();
+    return send.apply(sentToken)
         .thenCompose(
             r -> {
               if (r.status != 401) return CompletableFuture.completedFuture(r);
-              return reauth.get().thenCompose(ok -> ok ? send.get() : CompletableFuture.completedFuture(r));
+              String nowToken = currentToken.get();
+              boolean stale = sentToken != null && !sentToken.equals(nowToken);
+              if (stale ? retriedStale : reauthed) return CompletableFuture.completedFuture(r);
+              return reauth
+                  .apply(sentToken)
+                  .thenCompose(
+                      outcome -> {
+                        if (outcome == VaultController.ReauthOutcome.TRANSIENT) {
+                          CompletableFuture<ApiClient.ApiResponse> failed = new CompletableFuture<>();
+                          failed.completeExceptionally(
+                              new CodedException("Auth refresh temporarily unavailable", "REAUTH_TRANSIENT"));
+                          return failed;
+                        }
+                        if (outcome != VaultController.ReauthOutcome.REFRESHED) {
+                          return CompletableFuture.completedFuture(r);
+                        }
+                        return withReauthAttempt(
+                            currentToken, send, reauth, retriedStale || stale, reauthed || !stale);
+                      });
             });
   }
 
@@ -618,7 +661,7 @@ public final class Tasker {
 
     static Probe of(ApiClient.ApiResponse r) {
       if (r.status == 410) throw new CodedException("File is trashed", "TRASHED");
-      if (!r.ok() && r.status != 404) throw new CodedException("HEAD failed: " + r.status, "HEAD_FAILED");
+      if (!r.ok() && r.status != 404) throw new CodedException("HEAD failed: " + r.status, "HTTP_" + r.status);
       int head = headerInt(r, Consts.HEADER_STORAGE_VERSION, 0); // 404: no version yet
       return new Probe(head, headerInt(r, Consts.HEADER_STORAGE_NEXT_VERSION, head + 1));
     }
@@ -628,9 +671,10 @@ public final class Tasker {
     return Probe.of(headSend(v, "HEAD", fileId, null, Collections.emptyMap()));
   }
 
-  private Map<String, String> authHeaders(VaultController v) {
+  private Map<String, String> authHeaders(VaultController v, String token) {
+    if (token == null) throw new CodedException("Not authenticated", "NOT_AUTHENTICATED");
     Map<String, String> h = v.authedHeaders();
-    h.put("Authorization", "Bearer " + v.getAuthToken());
+    h.put("Authorization", "Bearer " + token);
     return h;
   }
 

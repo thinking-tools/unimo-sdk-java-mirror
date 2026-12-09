@@ -41,7 +41,7 @@ class LLMTest {
 
   @Test
   void emptyTurnRejectedLocally() {
-    LLM llm = new LLM(new Connection("http://localhost", null));
+    LLM llm = new LLM(new Connection("http://localhost", null, null, () -> null, null));
     CodedException e = assertThrows(CodedException.class, () -> llm.complete(Collections.emptyList()));
     assertEquals("EMPTY_MESSAGES", e.getCode());
   }

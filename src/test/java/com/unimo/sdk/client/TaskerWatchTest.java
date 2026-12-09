@@ -34,7 +34,7 @@ class TaskerWatchTest {
   }
 
   private static Tasker live() {
-    return new Tasker("http://localhost", new Connection("http://localhost", null));
+    return new Tasker("http://localhost", new Connection("http://localhost", null, null, () -> null, null));
   }
 
   @Test

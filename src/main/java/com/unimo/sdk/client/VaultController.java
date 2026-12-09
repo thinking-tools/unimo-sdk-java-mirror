@@ -75,6 +75,11 @@ public final class VaultController {
   /** Fired once when a reauth comes back {@link ReauthOutcome#REVOKED}: a manager removed this
    *  device. Wired by {@link Account}. */
   volatile Runnable onRevoked;
+  /** Fired whenever a reauth mints a new auth token. Wired by {@link Account}. */
+  volatile Runnable onTokenRefreshed;
+  /** Fired when a reauth is definitively refused ({@link ReauthOutcome#REJECTED}: 401/403/404/426,
+   *  or 2xx without a usable token). Wired by {@link Account#onAuthRejected}. */
+  volatile Consumer<CodedException> onAuthRejected;
   /** Run when an update here had to take in a manifest another device committed first. Nothing else
    *  announces that one: its frame finds the version already held. Wired by {@link Tasker#hookVault}. */
   volatile Runnable onAdopted;
@@ -418,7 +423,9 @@ public final class VaultController {
     // Tokens expire while the app stays open: on 401 the token is refreshed and the same signed manifest sent once more.
     String url = serviceUrl + "/api/auth/manifest";
     return Tasker.withReauth(
-            () -> ApiClient.authRequest("PUT", url, authToken, signed, authedHeaders(), this), this::handleAuthError)
+            () -> authToken,
+            token -> ApiClient.authRequest("PUT", url, token, signed, authedHeaders(), this),
+            this::reauth)
         .thenApply(ApiClient.ApiResponse::jsonObject);
   }
 
@@ -429,7 +436,9 @@ public final class VaultController {
   private CompletableFuture<List<ManifestResult>> fetchManifests(Integer after) {
     String url = serviceUrl + "/api/auth/manifest" + (after == null ? "" : "?after=" + after);
     return Tasker.withReauth(
-            () -> ApiClient.authRequest("GET", url, authToken, null, authedHeaders(), this), this::handleAuthError)
+            () -> authToken,
+            token -> ApiClient.authRequest("GET", url, token, null, authedHeaders(), this),
+            this::reauth)
         .thenApply(
             resp -> {
               Map<String, Object> body = resp.ok() ? resp.jsonObject() : null;
@@ -536,8 +545,21 @@ public final class VaultController {
    * 3-in-5s client-side throttle, which folded transient failures into a permanent halt.
    */
   CompletableFuture<ReauthOutcome> reauth() {
+    return reauth(null);
+  }
+
+  /**
+   * Single-flight reauth with stale-token deduplication. When {@code failedToken} is non-null and
+   * another caller has already rotated past it (with no newer refresh in flight), returns
+   * {@link ReauthOutcome#REFRESHED} without calling {@code /api/auth/reauth}, avoiding overwriting
+   * the newer token in the gateway's single token slot.
+   */
+  CompletableFuture<ReauthOutcome> reauth(String failedToken) {
     synchronized (reauthLock) {
       if (inFlightReauth != null) return inFlightReauth;
+      if (failedToken != null && authToken != null && !failedToken.equals(authToken)) {
+        return CompletableFuture.completedFuture(ReauthOutcome.REFRESHED);
+      }
       CompletableFuture<ReauthOutcome> started;
       try {
         started = dispatchReauth();
@@ -589,25 +611,51 @@ public final class VaultController {
                 // Safe: classifyReauth returns REFRESHED only when authToken is a non-empty String.
                 this.authToken = (String) parsed.get("authToken");
                 takeQuota(parsed);
-              }
-              if (outcome == ReauthOutcome.REVOKED) {
+                notifySafely(onTokenRefreshed, "onTokenRefreshed");
+              } else if (outcome == ReauthOutcome.REVOKED) {
                 Runnable r = onRevoked;
                 onRevoked = null; // fire once
-                if (r != null) r.run();
+                notifySafely(r, "onRevoked");
+              } else if (outcome == ReauthOutcome.REJECTED) {
+                Consumer<CodedException> listener = onAuthRejected;
+                if (listener != null) {
+                  CodedException err =
+                      resp.ok()
+                          ? new CodedException(
+                              String.valueOf(
+                                  parsed != null ? parsed.getOrDefault("message", "Reauth returned no token") : "Reauth returned no token"),
+                              "AUTH_REJECTED")
+                          : new CodedException("HTTP " + resp.status + ": " + resp.text(), ApiClient.errorCode(resp));
+                  notifySafely(() -> listener.accept(err), "onAuthRejected");
+                }
               }
               return outcome;
             })
         .exceptionally(e -> ReauthOutcome.TRANSIENT);
   }
 
+  private static void notifySafely(Runnable callback, String name) {
+    if (callback == null) return;
+    try {
+      callback.run();
+    } catch (RuntimeException e) {
+      System.err.println("[Vault] " + name + " listener error: " + e);
+    }
+  }
+
   /**
-   * Boolean view of {@link #reauth()} for the two HTTP callers ({@link #fetchManifests},
-   * {@link #invokeAuthed}) that only need "did the token refresh, should I retry once". This is the
-   * public surface; {@link #reauth()} is package-private and exposes the full tri-state to in-package
-   * callers (e.g. {@link Connection}).
+   * Boolean view of {@link #reauth()} for callers that only need "did the token refresh, should I
+   * retry". This is the public surface; {@link #reauth(String)} is package-private and exposes the
+   * full outcome to in-package callers (e.g. {@link Connection}, {@link Tasker}).
    */
   public CompletableFuture<Boolean> handleAuthError() {
-    return reauth().thenApply(o -> o == ReauthOutcome.REFRESHED);
+    return handleAuthError(null);
+  }
+
+  /** Like {@link #handleAuthError()}, skipping {@code /api/auth/reauth} when another caller has
+   *  already rotated past {@code failedToken}. */
+  public CompletableFuture<Boolean> handleAuthError(String failedToken) {
+    return reauth(failedToken).thenApply(o -> o == ReauthOutcome.REFRESHED);
   }
 
   // ── members (add / remove → key rotation + signed manifest PUT) ──
@@ -984,12 +1032,14 @@ public final class VaultController {
 
   // ── manager-only area + invites ──
 
-  /** Bearer-authed request with a single 401→reauth→retry (shared by invites + billing). */
+  /** Bearer-authed request with stale-token + single reauth retry on 401 (shared by invites + billing). */
   public CompletableFuture<ApiClient.ApiResponse> invokeAuthed(String method, String path, Map<String, Object> body) {
     if (authToken == null) throw new CodedException("Not authenticated", "NOT_AUTHENTICATED");
     String url = serviceUrl + path;
     return Tasker.withReauth(
-        () -> ApiClient.authRequest(method, url, authToken, body, authedHeaders(), this), this::handleAuthError);
+        () -> authToken,
+        token -> ApiClient.authRequest(method, url, token, body, authedHeaders(), this),
+        this::reauth);
   }
 
   private Map<String, Object> readManagerArea() {

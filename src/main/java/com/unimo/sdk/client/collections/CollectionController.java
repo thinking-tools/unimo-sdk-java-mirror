@@ -8,6 +8,7 @@ import com.unimo.sdk.crypto.CryptoUtils;
 import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -76,7 +77,7 @@ public final class CollectionController {
   /** The first download, shared by everyone who asks while it runs. */
   private CompletableFuture<KVContent> loading;
   private ReactiveValue.Subscription contentSub;
-  private ScheduledFuture<?> syncTask;
+  ScheduledFuture<?> syncTask;
   /** The tasker that routes change frames here, to take the watch back from that one. */
   private Tasker watchedBy;
   private boolean disposed;
@@ -84,6 +85,8 @@ public final class CollectionController {
   private int failedSaves;
   /** Done once the last save asked for is over: the next one starts then (see {@link #save()}). */
   private CompletableFuture<Void> lastSave = CompletableFuture.completedFuture(null);
+  /** Package-private seam for fast retry tests. */
+  long syncDebounceMs = SYNC_DEBOUNCE_MS;
 
   Remote remote =
       new Remote() {
@@ -271,9 +274,14 @@ public final class CollectionController {
         .thenCompose(x -> save(SAVE_ATTEMPTS))
         .whenComplete(
             (saved, err) -> {
+              KVContent kv;
+              boolean retry;
               synchronized (lock) {
                 failedSaves = err == null ? 0 : failedSaves + 1;
+                kv = content;
+                retry = err != null && !disposed && contentSub != null && isTransient(err);
               }
+              if (retry && kv != null && kv.hasPending()) scheduleSave();
               over.complete(null);
             });
   }
@@ -316,8 +324,8 @@ public final class CollectionController {
                 }
                 return overtaken ? pullAndMerge().thenApply(merged -> (Void) null) : CompletableFuture.<Void>completedFuture(null);
               }
-              Throwable cause = err instanceof CompletionException && err.getCause() != null ? err.getCause() : err;
-              if (!isCasError(err)) return failed(cause);
+              Throwable cause = unwrap(err);
+              if (!isCasError(cause)) return failed(cause);
               // Another device stored a version first. The pull also queues a later save for what is
               // still pending, so edits this call gives up on are not left waiting for the next edit.
               return pullAndMerge().thenCompose(merged -> attemptsLeft > 1 ? save(attemptsLeft - 1) : failed(cause));
@@ -409,7 +417,7 @@ public final class CollectionController {
       syncTask =
           SCHED.schedule(
               () -> save().exceptionally(e -> { System.err.println("collection auto-save error: " + e); return null; }),
-              SYNC_DEBOUNCE_MS << Math.min(failedSaves, MAX_BACKOFF_DOUBLINGS),
+              syncDebounceMs << Math.min(failedSaves, MAX_BACKOFF_DOUBLINGS),
               TimeUnit.MILLISECONDS);
     }
   }
@@ -478,6 +486,13 @@ public final class CollectionController {
     }
   }
 
+  /** True when the most recent save failed and no later save has succeeded yet. */
+  public boolean hasFailedSave() {
+    synchronized (lock) {
+      return failedSaves > 0;
+    }
+  }
+
   public KVContent content() {
     synchronized (lock) {
       if (content == null) throw new CodedException("Not loaded", "NOT_LOADED");
@@ -536,12 +551,23 @@ public final class CollectionController {
     return minimal;
   }
 
+  private static Throwable unwrap(Throwable err) {
+    Throwable t = err;
+    while (t instanceof CompletionException && t.getCause() != null) t = t.getCause();
+    return t;
+  }
+
+  private static boolean isTransient(Throwable err) {
+    Throwable t = unwrap(err);
+    if (t instanceof IOException) return true;
+    if (!(t instanceof CodedException)) return false;
+    String code = ((CodedException) t).getCode();
+    return "REAUTH_TRANSIENT".equals(code) || (code != null && code.matches("HTTP_5\\d\\d"));
+  }
+
   private static boolean isCasError(Throwable err) {
-    Throwable t = err instanceof CompletionException && err.getCause() != null ? err.getCause() : err;
-    if (t instanceof CodedException) {
-      String code = ((CodedException) t).getCode();
-      if ("CAS_FAILED".equals(code)) return true;
-    }
+    Throwable t = unwrap(err);
+    if (t instanceof CodedException && "CAS_FAILED".equals(((CodedException) t).getCode())) return true;
     String m = t.getMessage();
     return m != null && (m.contains("CAS") || m.contains("VERSION_MISMATCH"));
   }

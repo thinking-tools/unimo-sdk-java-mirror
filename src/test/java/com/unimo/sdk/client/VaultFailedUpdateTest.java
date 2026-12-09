@@ -23,9 +23,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -501,6 +503,121 @@ class VaultFailedUpdateTest {
     content.set("k", "after");
     ExecutionException disposed = assertThrows(ExecutionException.class, () -> await(notes.flush()));
     assertEquals("DISPOSED", ((CodedException) disposed.getCause()).getCode());
+  }
+
+  @Test
+  void reauthSkipsGatewayWhenFailedTokenWasAlreadyRotatedUnlessNewerRefreshIsInFlight() throws Exception {
+    VaultController vault = login();
+    String initial = vault.getAuthToken();
+
+    assertEquals(VaultController.ReauthOutcome.REFRESHED, await(vault.reauth(initial)));
+    String rotated = vault.getAuthToken();
+    assertFalse(initial.equals(rotated));
+    assertEquals(1, gateway.reauths.get());
+
+    // Stale caller carrying the old token reuses the rotated token without overwriting it on the gateway.
+    assertEquals(VaultController.ReauthOutcome.REFRESHED, await(vault.reauth(initial)));
+    assertEquals(1, gateway.reauths.get());
+
+    // If a newer refresh is already in flight, a stale caller awaits it instead of returning early.
+    CountDownLatch arrived = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    gateway.reauthArrived = arrived;
+    gateway.releaseReauth = release;
+    CompletableFuture<VaultController.ReauthOutcome> active = vault.reauth();
+    assertTrue(arrived.await(5, TimeUnit.SECONDS));
+    CompletableFuture<VaultController.ReauthOutcome> stale = vault.reauth(initial);
+    release.countDown();
+    assertEquals(VaultController.ReauthOutcome.REFRESHED, await(active));
+    assertEquals(VaultController.ReauthOutcome.REFRESHED, await(stale));
+    assertEquals(2, gateway.reauths.get());
+    assertFalse(rotated.equals(vault.getAuthToken()));
+  }
+
+  @Test
+  void reauthFiresOnTokenRefreshedAndOnAuthRejectedOnlyOnDefinitiveRejections() throws Exception {
+    VaultController vault = login();
+    AtomicInteger refreshed = new AtomicInteger();
+    AtomicReference<CodedException> rejected = new AtomicReference<>();
+    vault.onTokenRefreshed = () -> {
+      refreshed.incrementAndGet();
+      throw new RuntimeException("listener bug must not corrupt outcome");
+    };
+    vault.onAuthRejected = err -> {
+      rejected.set(err);
+      throw new RuntimeException("listener bug must not corrupt outcome");
+    };
+
+    assertEquals(VaultController.ReauthOutcome.REFRESHED, await(vault.reauth()));
+    assertEquals(1, refreshed.get());
+    assertEquals(null, rejected.get());
+
+    gateway.reauthStatus = 503;
+    assertEquals(VaultController.ReauthOutcome.TRANSIENT, await(vault.reauth()));
+    assertEquals(null, rejected.get());
+
+    gateway.reauthStatus = 401;
+    assertEquals(VaultController.ReauthOutcome.REJECTED, await(vault.reauth()));
+    assertNotNull(rejected.get());
+    assertEquals("HTTP_401", rejected.get().getCode());
+
+    gateway.reauthStatus = 0;
+    gateway.reauthEmptyToken = true;
+    rejected.set(null);
+    assertEquals(VaultController.ReauthOutcome.REJECTED, await(vault.reauth()));
+    assertNotNull(rejected.get());
+    assertEquals("AUTH_REJECTED", rejected.get().getCode());
+  }
+
+  @Test
+  void accountNotifiesAuthRejectedAndFlushesFailedCollectionsWhenLaterRefreshSucceeds() throws Exception {
+    Account account = await(client.loginAccount(ACCOUNT, deviceSeed, false));
+    AtomicReference<CodedException> rejected = new AtomicReference<>();
+    account.onAuthRejected(rejected::set);
+
+    KVContent notes = await(account.createNewCollection("notes", Consts.COLLECTION_TYPE_KV));
+    CollectionController col = account.listCollections().get(0);
+
+    // Save hits 401 while /reauth is rejected (clock skew): fails as UNAUTHORIZED, notifies app.
+    gateway.reauthStatus = 401;
+    gateway.nextStoragePutStatus = 401;
+    notes.set("k", "v");
+    ExecutionException failed = assertThrows(ExecutionException.class, () -> await(col.flush()));
+    assertEquals("UNAUTHORIZED", ((CodedException) failed.getCause()).getCode());
+    assertNotNull(rejected.get());
+    assertEquals("HTTP_401", rejected.get().getCode());
+    assertTrue(col.hasFailedSave());
+    assertTrue(notes.hasPending());
+
+    // Once clock skew clears, refreshToken() mints a fresh token and flushes the failed collection.
+    gateway.reauthStatus = 0;
+    assertTrue(await(account.refreshToken()));
+    long deadline = System.currentTimeMillis() + 5_000;
+    while ((notes.hasPending() || col.hasFailedSave()) && System.currentTimeMillis() < deadline) Thread.sleep(10);
+    assertFalse(notes.hasPending(), "the failed edit was not flushed after token refresh");
+    assertFalse(col.hasFailedSave());
+    account.destroy();
+  }
+
+  @Test
+  void accountStopsConnectionOnRevokedEvenWithoutARegisteredCallback() throws Exception {
+    VaultController laptop = login();
+    byte[] phoneSeed = seed();
+    await(laptop.addMemberWithSeed(phoneSeed, "phone", Consts.ROLE_MEMBER, null));
+    Account phone = await(client.loginAccount(ACCOUNT, phoneSeed, true));
+    // Intentionally do NOT call phone.onRevoked(...)
+    await(laptop.removeMember(Members.buildMember(phoneSeed).memberId));
+
+    assertEquals(VaultController.ReauthOutcome.REVOKED, await(phone.vault().reauth()));
+    // Connection must already be stopped so a subsequent networkAvailable() cannot reopen it.
+    AtomicInteger opened = new AtomicInteger();
+    phone.connection().socketFactory = (req, listener) -> {
+      opened.incrementAndGet();
+      throw new AssertionError("revoked connection must not reopen");
+    };
+    phone.connection().networkAvailable();
+    assertEquals(0, opened.get());
+    phone.destroy();
   }
 
   /** The value at {@code key} in the vault's first collection, as a fresh load reads it. */

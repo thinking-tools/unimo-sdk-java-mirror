@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -28,6 +29,15 @@ final class StandInGateway {
   volatile Map<String, Object> quota;
   /** Whether an upload is refused as one the plan has no room for. */
   volatile boolean storageFull;
+  /** When non-0: the next storage PUT is answered with this HTTP status (once). */
+  volatile int nextStoragePutStatus;
+  /** When non-0: /api/auth/reauth answers with this non-2xx HTTP status. */
+  volatile int reauthStatus;
+  /** When true: /api/auth/reauth answers 200 ok:true without an authToken. */
+  volatile boolean reauthEmptyToken;
+  /** Optional latches to pause /api/auth/reauth in flight for concurrency tests. */
+  volatile CountDownLatch reauthArrived;
+  volatile CountDownLatch releaseReauth;
   /** The page a billing checkout or portal request is answered with. */
   volatile Object billingUrl;
   /** Whether a one-piece upload is kept, to be downloaded again. */
@@ -126,9 +136,20 @@ final class StandInGateway {
       return login;
     }
     if (path.equals("/api/auth/reauth")) {
-      reauths.incrementAndGet();
+      CountDownLatch arrived = reauthArrived;
+      CountDownLatch release = releaseReauth;
+      if (arrived != null) arrived.countDown();
+      if (release != null) {
+        try {
+          release.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      int n = reauths.incrementAndGet();
+      if (reauthStatus != 0) return answer(reauthStatus, false);
       Map<String, Object> refreshed = answer(200, true);
-      refreshed.put("authToken", "t2");
+      if (!reauthEmptyToken) refreshed.put("authToken", "t" + (n + 1));
       refreshed.put("quota", quota);
       return refreshed;
     }
@@ -142,7 +163,14 @@ final class StandInGateway {
       trashed.putAll(Json.obj("trashedAt", 1L, "expiresAt", 2L, "retentionDays", 30L, "blobsAffected", 1L, "bytesAffected", 1L));
       return trashed;
     }
-    if (path.startsWith("/api/storage/")) return storageFull ? answer(402, false) : stored(201, 1);
+    if (path.startsWith("/api/storage/")) {
+      if (method.equals("PUT") && nextStoragePutStatus != 0) {
+        int status = nextStoragePutStatus;
+        nextStoragePutStatus = 0;
+        return answer(status, false);
+      }
+      return storageFull ? answer(402, false) : stored(201, 1);
+    }
     if (method.equals("GET")) {
       // Version n is manifests[n - 1]. Without `after`: the latest only.
       Map<String, Object> held = answer(200, true);

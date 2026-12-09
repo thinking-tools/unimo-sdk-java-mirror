@@ -14,6 +14,10 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -61,6 +65,8 @@ public final class Connection {
   private static final long RECONNECT_STABLE_MS = 30_000;
   /** How long a token is used on an open socket before it is refreshed: well inside the gateway's 2 hours. */
   private static final long TOKEN_REFRESH_MS = TimeUnit.MINUTES.toMillis(90);
+  /** Backoff before retrying a rejected proactive refresh on an open socket (avoids both 20s spin and waiting past the 2h expiry). */
+  private static final long TOKEN_REJECTED_RETRY_MS = TimeUnit.MINUTES.toMillis(5);
   /** How often an open socket's token is looked at: as often as the socket is pinged. */
   private static final long TOKEN_CHECK_MS = 20_000;
   /** Backs the {@link WsRequest} per-request timeouts and the reconnect schedule. */
@@ -85,14 +91,22 @@ public final class Connection {
           .build();
 
   private final String wsBase;
-  private final VaultController vault;
+  private final String vaultId;
+  private final String memberId;
+  private final Supplier<String> tokenFn;
+  private final Function<String, CompletableFuture<VaultController.ReauthOutcome>> reauthFn;
   private final Map<String, Set<Handler>> handlers = new ConcurrentHashMap<>();
   private final Set<Runnable> openListeners = ConcurrentHashMap.newKeySet();
   private final Set<CompletableFuture<Map<String, Object>>> pending = ConcurrentHashMap.newKeySet();
 
+  /** Package-private test seams. */
+  BiFunction<Request, WebSocketListener, WebSocket> socketFactory = CLIENT::newWebSocket;
+  LongSupplier clock = System::currentTimeMillis;
+
   private volatile WebSocket ws;
   private volatile boolean connected;
-  private volatile boolean stopped;
+  private volatile boolean stopped = true;
+  private boolean halted;
   private volatile int generation;
   /** One-shot, armed by {@link #networkAvailable()} before it cancels a half-dead socket: that
    *  socket's terminal callback reopens once. Consumed unconditionally, so a failed reopen cannot
@@ -102,39 +116,68 @@ public final class Connection {
   private volatile int reauthStreak;
   /** Backoff attempt counter — guarded by {@code this} (scheduleReconnect's lock). */
   private int reconnectAttempt;
-  private ScheduledFuture<?> reconnectTask;
+  ScheduledFuture<?> reconnectTask;
   /** When the token in use was issued, as far as this connection knows: at start (right after the
    *  login) and at each refresh it asked for. Wall-clock, so time spent suspended counts. */
   private volatile long tokenSinceMs;
   private ScheduledFuture<?> tokenCheck;
 
   public Connection(String serviceUrl, VaultController vault) {
-    this.wsBase = serviceUrl.replaceAll("/+$", "").replaceFirst("^http", "ws"); // http(s) -> ws(s)
-    this.vault = vault;
+    this(serviceUrl, vault.getId(), vault.getMemberId(), vault::getAuthToken, vault::reauth);
   }
 
-  public void start() {
+  Connection(
+      String serviceUrl,
+      String vaultId,
+      String memberId,
+      Supplier<String> tokenFn,
+      Function<String, CompletableFuture<VaultController.ReauthOutcome>> reauthFn) {
+    this.wsBase = serviceUrl.replaceAll("/+$", "").replaceFirst("^http", "ws"); // http(s) -> ws(s)
+    this.vaultId = vaultId;
+    this.memberId = memberId;
+    this.tokenFn = tokenFn;
+    this.reauthFn = reauthFn;
+  }
+
+  public synchronized void start() {
     stopped = false;
-    generation++; // invalidate any in-flight reauth from a prior connection
     reauthStreak = 0; // fresh start = fresh intent
-    tokenSinceMs = System.currentTimeMillis();
+    tokenSinceMs = clock.getAsLong();
     if (tokenCheck != null) tokenCheck.cancel(false);
     tokenCheck =
         SCHED.scheduleWithFixedDelay(this::refreshOldToken, TOKEN_CHECK_MS, TOKEN_CHECK_MS, TimeUnit.MILLISECONDS);
     open();
   }
 
-  public void stop() {
-    stopped = true;
-    generation++; // any in-flight reauth must not reopen on the restarted connection
-    if (reconnectTask != null) reconnectTask.cancel(false);
-    if (tokenCheck != null) tokenCheck.cancel(false);
-    WebSocket w = this.ws;
-    if (w != null) {
-      w.close(1000, "client stop");
-      this.ws = null;
+  /** Record that the vault minted a fresh token outside this connection's own timer (e.g. an HTTP
+   *  401 refresh): pushes out the next proactive refresh, and re-opens if the connection had halted
+   *  on a prior rejected reauth. */
+  synchronized void noteTokenRefreshed() {
+    tokenSinceMs = clock.getAsLong();
+    if (halted && !stopped && ws == null && (reconnectTask == null || reconnectTask.isDone())) {
+      reauthStreak = 0;
+      open();
     }
-    connected = false;
+  }
+
+  public void stop() {
+    WebSocket w;
+    synchronized (this) {
+      stopped = true;
+      generation++; // any in-flight reauth must not reopen on the restarted connection
+      if (reconnectTask != null) {
+        reconnectTask.cancel(false);
+        reconnectTask = null;
+      }
+      if (tokenCheck != null) {
+        tokenCheck.cancel(false);
+        tokenCheck = null;
+      }
+      w = this.ws;
+      this.ws = null;
+      connected = false;
+    }
+    if (w != null) w.close(1000, "client stop");
     failPending("client stop");
   }
 
@@ -157,20 +200,24 @@ public final class Connection {
    * repeatedly is safe (and covers drops that happen with no network change, e.g. a gateway
    * restart, when wired to app resume).
    */
-  public synchronized void networkAvailable() {
-    if (stopped) return;
-    reauthStreak = 0; // fresh external event = fresh intent
-    if (reconnectTask != null) { // pending reconnect is superseded by an immediate open
-      reconnectTask.cancel(false);
-      reconnectTask = null;
+  public void networkAvailable() {
+    WebSocket toCancel = null;
+    synchronized (this) {
+      if (stopped) return;
+      reauthStreak = 0; // fresh external event = fresh intent
+      if (reconnectTask != null) { // pending reconnect is superseded by an immediate open
+        reconnectTask.cancel(false);
+        reconnectTask = null;
+      }
+      WebSocket w = this.ws;
+      if (w == null) {
+        open();
+      } else if (!connected) {
+        reopenOnFailure = true; // consumed (once) by the cancelled socket's terminal callback
+        toCancel = w;
+      }
     }
-    WebSocket w = this.ws;
-    if (w == null) {
-      open();
-    } else if (!connected) {
-      reopenOnFailure = true; // consumed (once) by the cancelled socket's terminal callback
-      w.cancel();
-    }
+    if (toCancel != null) toCancel.cancel();
   }
 
   /** Register a handler for a server message {@code type}; returns an unsubscribe handle. */
@@ -312,18 +359,19 @@ public final class Connection {
    *  terminal callbacks, and the reauth completion — the ws null-check must be atomic with the
    *  assignment. newWebSocket never invokes callbacks synchronously, so no deadlock risk. */
   private synchronized void open() {
-    if (stopped) return;
-    if (this.ws != null) return; // already connecting/connected; generation guard covers reauth races
-    String token = vault.getAuthToken();
+    if (stopped || this.ws != null) return;
+    int gen = ++generation;
+    halted = false;
+    String token = tokenFn.get();
     if (token == null) { // pre-login; retry on backoff rather than waiting for an external event
       scheduleReconnect(false);
       return;
     }
     // token (130-hex), vid/mid (64-hex) are all URL-safe — no percent-encoding needed.
     String url =
-        wsBase + "/api/ws?token=" + token + "&vid=" + vault.getId() + "&mid=" + vault.getMemberId()
+        wsBase + "/api/ws?token=" + token + "&vid=" + vaultId + "&mid=" + memberId
             + "&" + Consts.QUERY_API_VERSION + "=" + Consts.API_VERSION;
-    this.ws = CLIENT.newWebSocket(new Request.Builder().url(url).build(), new Listener());
+    this.ws = socketFactory.apply(new Request.Builder().url(url).build(), new Listener(gen, token));
   }
 
   private void dispatch(String text) {
@@ -351,7 +399,7 @@ public final class Connection {
   }
 
   private synchronized void scheduleReconnect(boolean resetBackoff) {
-    if (stopped) return;
+    if (stopped || this.ws != null) return;
     if (resetBackoff) reconnectAttempt = 0;
     if (reconnectTask != null && !reconnectTask.isDone()) return;
     int attempt = reconnectAttempt++;
@@ -370,61 +418,76 @@ public final class Connection {
   }
 
   /**
-   * Reauths (single-flight via {@link VaultController#reauth()}) then acts on the outcome. Called
-   * from {@link Listener#onFailure} on an HTTP 401/410 upgrade rejection (the expired-token case),
-   * from {@link Listener#onClosed} on a {@code 1008} close, and from any close-before-open.
-   * REFRESHED reconnects promptly (backoff reset), streak-capped by {@link #REAUTH_STREAK_CAP} so
-   * a fresh token the gateway keeps rejecting (clock skew) can't loop unthrottled; TRANSIENT keeps
-   * backing off; a definitive rejection (404/401/403) halts the chain. A {@code generation}
-   * snapshot drops the completion if a {@link #stop()}/{@link #start()} cycle happened in the
-   * meantime, so a late reauth can't double-open a socket on a restarted connection.
+   * Reauths (single-flight via {@link VaultController#reauth(String)}) then acts on the outcome.
+   * Called from {@link Listener#onFailure} on an HTTP 401/410 upgrade rejection (the expired-token
+   * case), from {@link Listener#onClosed} on a {@code 1008}/{@code 4001} close, and from any
+   * close-before-open. REFRESHED reconnects promptly (backoff reset), streak-capped by
+   * {@link #REAUTH_STREAK_CAP} so a fresh token the gateway keeps rejecting (clock skew) can't loop
+   * unthrottled; TRANSIENT keeps backing off; a definitive rejection (404/401/403/426) or
+   * revocation halts the chain. The socket's {@code gen} drops the completion if a newer socket
+   * opened (via {@link #networkAvailable()} / {@link #start()}) or {@link #stop()} ran meanwhile.
    */
-  private void runReauthThenReconnect() {
-    final int gen = generation;
-    refreshToken()
+  private void runReauthThenReconnect(int gen, String failedToken) {
+    synchronized (this) {
+      if (stopped || gen != generation) return;
+    }
+    refreshToken(failedToken)
         .whenComplete(
             (outcome, err) -> {
-              if (stopped || gen != generation) return;
-              // reauth() always completes normally (TRANSIENT on any failure, incl. a sync throw),
-              // so outcome is non-null and err is null — switch directly on it.
-              switch (outcome) {
-                case REFRESHED:
-                  if (++reauthStreak > REAUTH_STREAK_CAP) {
-                    System.err.println(
-                        "[Connection] reauth keeps succeeding but the upgrade keeps failing ("
-                            + reauthStreak + "x) — reconnects throttled to backoff");
-                    scheduleReconnect(false);
+              synchronized (Connection.this) {
+                if (stopped || gen != generation) return;
+                if (err != null || outcome == null) {
+                  scheduleReconnect(false);
+                  return;
+                }
+                switch (outcome) {
+                  case REFRESHED:
+                    if (++reauthStreak > REAUTH_STREAK_CAP) {
+                      System.err.println(
+                          "[Connection] reauth keeps succeeding but the upgrade keeps failing ("
+                              + reauthStreak + "x) — reconnects throttled to backoff");
+                      scheduleReconnect(false);
+                      break;
+                    }
+                    scheduleReconnect(true); // fresh token — reconnect promptly
                     break;
-                  }
-                  scheduleReconnect(true); // fresh token — reconnect promptly
-                  break;
-                case TRANSIENT:
-                  scheduleReconnect(false); // transient failure — retry on backoff
-                  break;
-                case REJECTED:
-                default:
-                  System.err.println(
-                      "[Connection] reauth rejected (404/401/403 — account/member problem)"
-                          + " — connection halted");
-                  break;
+                  case TRANSIENT:
+                    scheduleReconnect(false); // transient failure — retry on backoff
+                    break;
+                  case REJECTED:
+                    halted = true;
+                    System.err.println(
+                        "[Connection] reauth rejected (404/401/403/426 — account/member problem)"
+                            + " — connection halted");
+                    break;
+                  case REVOKED:
+                    halted = true;
+                    System.err.println("[Connection] member revoked — connection halted");
+                    break;
+                }
               }
             });
   }
 
-  /** Has the vault refresh the token (single-flight). A fresh one, or a refusal for good, is not
-   *  asked about again before the next interval; a failure in passing is, at the next look. */
-  private CompletableFuture<VaultController.ReauthOutcome> refreshToken() {
-    return vault
-        .reauth()
+  /** Has the vault refresh the token (single-flight). A fresh one resets the 90m window; a rejected
+   *  proactive refresh backs off 5m; a transient failure retries at the next check. */
+  private CompletableFuture<VaultController.ReauthOutcome> refreshToken(String failedToken) {
+    return reauthFn
+        .apply(failedToken)
         .thenApply(
             outcome -> {
-              if (outcome != VaultController.ReauthOutcome.TRANSIENT) tokenSinceMs = System.currentTimeMillis();
+              if (outcome == VaultController.ReauthOutcome.REFRESHED
+                  || outcome == VaultController.ReauthOutcome.REVOKED) {
+                tokenSinceMs = clock.getAsLong();
+              } else if (outcome == VaultController.ReauthOutcome.REJECTED) {
+                tokenSinceMs = clock.getAsLong() - TOKEN_REFRESH_MS + TOKEN_REJECTED_RETRY_MS;
+              }
               return outcome;
             });
   }
 
-  private void refreshOldToken() {
-    if (isTokenDue(connected, System.currentTimeMillis() - tokenSinceMs)) refreshToken();
+  void refreshOldToken() {
+    if (isTokenDue(connected, clock.getAsLong() - tokenSinceMs)) refreshToken(null);
   }
 
   /** Whether a token of this age is refreshed now: only on an open socket (one that is reconnecting
@@ -442,19 +505,29 @@ public final class Connection {
   }
 
   private final class Listener extends WebSocketListener {
+    private final int gen;
+    private final String openedToken;
     /** Wall-clock ms when onOpen fired. Per-instance so a rejected upgrade (which never opens)
      *  can't borrow a prior connection's uptime to reset backoff — the hot-loop bug. */
     private long openedAtMs;
     /** True once onOpen fired — a terminal callback before it is an upgrade that never opened. */
     private boolean opened;
 
+    Listener(int gen, String openedToken) {
+      this.gen = gen;
+      this.openedToken = openedToken;
+    }
+
     @Override
     public void onOpen(WebSocket webSocket, Response response) {
-      if (webSocket != Connection.this.ws) return; // stale socket (replaced or stop()ed) — no-op
-      connected = true;
-      reauthStreak = 0; // a real open clears the reauth-loop streak
-      opened = true;
-      openedAtMs = System.currentTimeMillis();
+      synchronized (Connection.this) {
+        if (webSocket != Connection.this.ws) return; // stale socket (replaced or stop()ed) — no-op
+        connected = true;
+        reopenOnFailure = false;
+        reauthStreak = 0; // a real open clears the reauth-loop streak
+        opened = true;
+        openedAtMs = clock.getAsLong();
+      }
       // Backoff is reset on close (stability-gated at the close site), NOT here — resetting
       // here would let an accept-then-immediately-die cycle hot-loop at the 250ms floor.
       for (Runnable l : openListeners) {
@@ -478,61 +551,79 @@ public final class Connection {
 
     @Override
     public void onClosed(WebSocket webSocket, int code, String reason) {
-      if (webSocket != Connection.this.ws) return; // stale socket (replaced or stop()ed) — no-op
-      reopenOnFailure = false; // a clean close disarms a pending reopen
-      connected = false;
-      Connection.this.ws = null;
+      boolean isStopped;
+      boolean wasOpened;
+      long uptimeMs;
+      synchronized (Connection.this) {
+        if (webSocket != Connection.this.ws) return; // stale socket (replaced or stop()ed) — no-op
+        reopenOnFailure = false; // a clean close disarms a pending reopen
+        connected = false;
+        Connection.this.ws = null;
+        isStopped = stopped;
+        wasOpened = opened;
+        uptimeMs = clock.getAsLong() - openedAtMs;
+      }
       // After connected=false: a send() racing this close either sees the flag (fails fast) or
       // its already-registered future is failed here — no request can slip through unrejected.
       failPending("WebSocket closed: " + code + " " + reason);
-      if (stopped) return;
+      if (isStopped) return;
       if (code == 1008 || code == 4001) {
         // 1008 is a policy/wiring-fault close (the gateway rejects expired auth at the HTTP
         // upgrade as 401, not via 1008); 4001 is the gateway closing the socket because a manager
-        // removed this member — the reauth then answers NOT_A_MEMBER → REVOKED → halt.
-        runReauthThenReconnect();
+        // removed this member — pass null so reauth always verifies against /api/auth/reauth.
+        runReauthThenReconnect(gen, code == 4001 ? null : openedToken);
         return;
       }
-      if (!opened) {
+      if (!wasOpened) {
         // Close-before-open (port of the TS 78ccfa1 fix): an upgrade the server accepted then
         // dropped without any auth signal. Refresh the token first — expiry is the common cause —
         // then reconnect regardless of the refresh outcome.
-        runReauthThenReconnect();
+        runReauthThenReconnect(gen, openedToken);
         return;
       }
-      scheduleReconnect(System.currentTimeMillis() - openedAtMs >= RECONNECT_STABLE_MS);
+      scheduleReconnect(uptimeMs >= RECONNECT_STABLE_MS);
     }
 
     @Override
     public void onFailure(WebSocket webSocket, Throwable t, Response response) {
-      if (webSocket != Connection.this.ws) return; // stale socket — no-op
-      boolean reopen = reopenOnFailure;
-      reopenOnFailure = false; // consume unconditionally: a failed reopen must not loop
-      connected = false;
-      Connection.this.ws = null;
+      boolean reopen;
+      boolean isStopped;
+      boolean wasOpened;
+      long uptimeMs;
+      synchronized (Connection.this) {
+        if (webSocket != Connection.this.ws) return; // stale socket — no-op
+        reopen = reopenOnFailure;
+        reopenOnFailure = false; // consume unconditionally: a failed reopen must not loop
+        connected = false;
+        Connection.this.ws = null;
+        isStopped = stopped;
+        wasOpened = opened;
+        uptimeMs = clock.getAsLong() - openedAtMs;
+      }
       failPending("WebSocket failure: " + t);
-      if (stopped) return;
+      if (isStopped) return;
       if (response != null) ApiClient.noteRefusal(response);
       int status = response != null ? response.code() : 0;
       if (shouldReauthAfterUpgradeFailure(status)) {
         // Upgrade rejected: 401 = expired/invalid token; 410 = manifest missing (also revokes the
         // token). Reauth instead of looping on the stale token — this is the expired-token path.
-        runReauthThenReconnect();
-        return;
-      }
-      if (!opened) {
-        // Failure-before-open without an auth status (transport error during upgrade): the TS
-        // original reauths here too — a token rejected in a way that surfaces as a plain
-        // transport failure otherwise needs a full backoff cycle before the 401 path is hit.
-        runReauthThenReconnect();
+        runReauthThenReconnect(gen, openedToken);
         return;
       }
       if (reopen) {
-        // networkAvailable() cancelled a half-dead socket — its terminal callback reopens now.
+        // networkAvailable() cancelled a connecting/half-dead socket — reopen now without forcing
+        // a redundant reauth (if the token is actually expired, the reopened upgrade gets 401).
         open();
         return;
       }
-      scheduleReconnect(System.currentTimeMillis() - openedAtMs >= RECONNECT_STABLE_MS);
+      if (!wasOpened) {
+        // Failure-before-open without an auth status (transport error during upgrade): the TS
+        // original reauths here too — a token rejected in a way that surfaces as a plain
+        // transport failure otherwise needs a full backoff cycle before the 401 path is hit.
+        runReauthThenReconnect(gen, openedToken);
+        return;
+      }
+      scheduleReconnect(uptimeMs >= RECONNECT_STABLE_MS);
     }
   }
 }

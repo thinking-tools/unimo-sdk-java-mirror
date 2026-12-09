@@ -28,6 +28,7 @@ public final class Account {
   private final Connection connection; // null when keepAlive=false
   private final Search search; // null when keepAlive=false
   private final LLM llm; // null when keepAlive=false
+  private volatile Runnable onRevokedCallback;
 
   public Account(String serviceUrl, VaultController vault, boolean keepAlive) {
     this.serviceUrl = serviceUrl;
@@ -41,7 +42,6 @@ public final class Account {
       this.connection.on("vault:event", this::planChanged);
       // Frames are live-only: a plan change pushed while the socket was down is caught up at each open.
       this.connection.onOpen(this::catchUpWithPlan);
-      this.connection.start();
       this.search = new Search(this.connection);
       this.llm = new LLM(this.connection);
     } else {
@@ -50,16 +50,44 @@ public final class Account {
       this.search = null;
       this.llm = null;
     }
+    // Always stop the live socket on revocation even if the caller never registered an onRevoked
+    // callback, and wire token-refresh recovery before start() opens the socket.
+    vault.onRevoked =
+        () -> {
+          if (this.connection != null) this.connection.stop();
+          Runnable cb = onRevokedCallback;
+          if (cb != null) cb.run();
+        };
+    vault.onTokenRefreshed =
+        () -> {
+          if (this.connection != null) this.connection.noteTokenRefreshed();
+          flushFailedCollections();
+        };
+    if (this.connection != null) this.connection.start();
   }
 
   /** Called once, from an SDK thread, when the gateway no longer accepts this device because a
    *  manager removed it (a reauth answered {@code NOT_A_MEMBER}); the live connection is stopped
    *  first. The host should drop the session and wipe the account's local data. */
   public void onRevoked(Runnable callback) {
-    vault.onRevoked = () -> {
-      if (connection != null) connection.stop();
-      callback.run();
-    };
+    this.onRevokedCallback = callback;
+  }
+
+  /** Called, from an SDK thread, when a reauth is definitively refused (401/403/404/426, or 2xx
+   *  without a usable token — e.g. clock skew, deleted account, version skew). */
+  public void onAuthRejected(Consumer<CodedException> callback) {
+    vault.onAuthRejected = callback;
+  }
+
+  /** Have the gateway issue a new token, for requests made outside the SDK with {@code authedHeaders}. */
+  public CompletableFuture<Boolean> refreshToken() {
+    return vault.handleAuthError();
+  }
+
+  /** Like {@link #refreshToken()}, skipping {@code /api/auth/reauth} when another caller has
+   *  already rotated past {@code failedToken}. */
+  public CompletableFuture<Boolean> refreshToken(String failedToken) {
+    return vault.handleAuthError(failedToken);
   }
 
   /** Called, from an SDK thread, when the gateway is caught handing out what no member wrote: {@code
@@ -127,6 +155,20 @@ public final class Account {
           .exceptionally(
               e -> {
                 System.err.println("[Account] save on catching up with the plan failed: " + e);
+                return null;
+              });
+    }
+  }
+
+  /** Retry collections whose last save failed (e.g. a non-transient 401 while reauth was rejected
+   *  or a transient failure waiting on backoff) now that a fresh token has been minted. */
+  private void flushFailedCollections() {
+    for (CollectionController c : vault.listCollections()) {
+      if (!c.hasFailedSave()) continue;
+      c.flush()
+          .exceptionally(
+              e -> {
+                System.err.println("[Account] save after token refresh failed: " + e);
                 return null;
               });
     }

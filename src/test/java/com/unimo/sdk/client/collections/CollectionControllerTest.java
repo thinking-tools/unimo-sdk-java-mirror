@@ -1,6 +1,7 @@
 package com.unimo.sdk.client.collections;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -10,6 +11,7 @@ import com.unimo.sdk.client.Tasker;
 import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -420,5 +422,44 @@ class CollectionControllerTest {
     for (Object[] upload : uploads) {
       assertEquals(((Integer) upload[1]).longValue(), contentOf(upload[0]).get("v"), "pinned to " + upload[1]);
     }
+  }
+
+  @Test
+  void autoSyncRetriesTransientSaveErrorsWithBackoffAndStopsOnPermanentErrors() throws Exception {
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob("a", 1L, 1));
+    AtomicInteger attempts = new AtomicInteger();
+    remote.onUpload =
+        () -> {
+          int n = attempts.incrementAndGet();
+          if (n == 1) return refused("reauth busy", "REAUTH_TRANSIENT");
+          if (n == 2) return refused("head PUT failed: 503", "HTTP_503");
+          if (n == 3) {
+            CompletableFuture<Tasker.UploadResult> io = new CompletableFuture<>();
+            io.completeExceptionally(new IOException("offline"));
+            return io;
+          }
+          return stored(2);
+        };
+    CollectionController c = collection(remote);
+    c.syncDebounceMs = 15;
+    KVContent kv = c.load(NO_SOCKET, true).join();
+
+    kv.set("a", 2L);
+    long deadline = System.currentTimeMillis() + 5_000;
+    while (kv.hasPending() && System.currentTimeMillis() < deadline) Thread.sleep(10);
+
+    assertEquals(4, attempts.get());
+    assertFalse(kv.hasPending());
+    assertFalse(c.hasFailedSave());
+    assertEquals(2, c.getVersion());
+
+    // Permanent errors (UNAUTHORIZED / STORAGE_FULL) never schedule a retry timer.
+    remote.onUpload = () -> refused("Unauthorized", "UNAUTHORIZED");
+    kv.set("a", 3L);
+    assertEquals("UNAUTHORIZED", codeOf(assertThrows(CompletionException.class, () -> c.flush().join())));
+    assertTrue(c.hasFailedSave());
+    assertTrue(c.syncTask == null || c.syncTask.isCancelled(), "permanent error must not schedule a retry");
+    c.dispose();
   }
 }
