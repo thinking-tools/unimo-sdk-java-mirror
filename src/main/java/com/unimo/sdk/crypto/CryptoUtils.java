@@ -67,7 +67,19 @@ public final class CryptoUtils {
     }
   }
 
+  /** Refuses a seed anyone can make again: one that failed to load arrives empty, one wiped after use all zero. */
+  public static void assertSeed(byte[] seed) {
+    boolean allZero = true;
+    if (seed != null) for (byte b : seed) allZero &= b == 0;
+    if (seed == null || seed.length < Consts.DEFAULT_SEED_LENGTH_BYTES || allZero) {
+      throw new CodedException(
+          "A seed must be at least " + Consts.DEFAULT_SEED_LENGTH_BYTES + " bytes, and not all zero", "INVALID_SEED");
+    }
+  }
+
+  /** The seeds a member's keys are made from: every login, registration, invite claim and added device comes here. */
   public static Seeds deriveSeeds(byte[] masterSeed) {
+    assertSeed(masterSeed);
     return new Seeds(
         hkdf384(masterSeed, Consts.CUSTOM_KEM_STRING, Consts.KEM_KEY_LENGTH_BYTES),
         hkdf384(masterSeed, Consts.CUSTOM_DSA_STRING, Consts.DSA_KEY_LENGTH_BYTES));

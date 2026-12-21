@@ -88,6 +88,8 @@ public final class Client {
     if (!Validators.validateEmail(mail)) throw new CodedException("Invalid email", "INVALID_EMAIL");
     byte[] thisDeviceSeed = deviceSeed != null ? deviceSeed : CryptoUtils.generateRandomBytes(Consts.DEFAULT_SEED_LENGTH_BYTES);
     byte[] recoverySeed = CryptoUtils.generateRandomBytes(Consts.DEFAULT_SEED_LENGTH_BYTES);
+    // Before any key exists: one refused mid-way would leave the master key and the recovery seed's keys unzeroed.
+    CryptoUtils.assertSeed(thisDeviceSeed);
     byte[] masterKey = AEAD.generateRawAEADKeyData();
 
     MemberCredentials thisDevice = Members.createNewCredentials(deviceName.trim(), Consts.ROLE_ADMIN, masterKey, thisDeviceSeed);
@@ -179,16 +181,20 @@ public final class Client {
     byte[] channelKey = Invites.deriveChannelKey(secret);
     Arrays.fill(secret, (byte) 0);
     byte[] seed = deviceSeed != null ? deviceSeed : CryptoUtils.generateRandomBytes(Consts.DEFAULT_SEED_LENGTH_BYTES);
-    MemberInfoBasics member = Members.buildMember(seed);
-    Map<String, Object> payload =
-        Json.obj(
-            "inviteId", inviteId,
-            "kemPub", Helpers.base64(member.kemKeys.publicKey),
-            "dsaPub", Helpers.base64(member.dsaKeys.publicKey),
-            "requestedName", requestedName.trim(),
-            "timestamp", System.currentTimeMillis());
-    String sealed = Invites.sealClaim(channelKey, payload, member.dsaKeys);
-    Arrays.fill(channelKey, (byte) 0);
+    String sealed;
+    try {
+      MemberInfoBasics member = Members.buildMember(seed);
+      Map<String, Object> payload =
+          Json.obj(
+              "inviteId", inviteId,
+              "kemPub", Helpers.base64(member.kemKeys.publicKey),
+              "dsaPub", Helpers.base64(member.dsaKeys.publicKey),
+              "requestedName", requestedName.trim(),
+              "timestamp", System.currentTimeMillis());
+      sealed = Invites.sealClaim(channelKey, payload, member.dsaKeys);
+    } finally {
+      Arrays.fill(channelKey, (byte) 0); // sealed or refused (a bad seed), the claim keeps no key
+    }
     return ApiClient.makeRequest(
             "POST", serviceUrl + "/api/auth/invite/" + inviteId + "/claim", Json.obj("sealed", sealed))
         .thenApply(

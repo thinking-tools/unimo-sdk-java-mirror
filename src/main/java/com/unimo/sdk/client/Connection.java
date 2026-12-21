@@ -3,6 +3,7 @@ package com.unimo.sdk.client;
 import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Json;
+import java.io.InterruptedIOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -14,6 +15,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -36,13 +38,15 @@ import okhttp3.WebSocketListener;
  * detectable: OkHttp's {@code pingInterval} fails the socket when pongs stop arriving, so a
  * half-open connection (gateway restart, NAT timeout, Doze suspension) can't linger as
  * {@code connected=true}. The app can accelerate recovery with OS events via {@link
- * #networkLost()} (kill the transport now instead of waiting for the pong timeout) and {@link
- * #networkAvailable()} (reconnect now) — both idempotent. Each connect attempt is bounded by a
- * call timeout (covers DNS, which {@code connectTimeout} does not), so a hung attempt can never
- * pin the connection. Auth failures recover on their own: the gateway rejects an expired-token
- * upgrade with HTTP 401 (delivered to {@link Listener#onFailure}), a close before open of any
- * code, or a {@code 1008} wiring-fault close; all trigger a single-flight reauth via {@link
- * VaultController#reauth()}. On success the connection reopens with the fresh token
+ * #networkLost()} (kill the transport now instead of waiting for the pong timeout), {@link
+ * #networkAvailable()} (reconnect now) and {@link #probe()} (app resume, user action) — all
+ * idempotent; an open socket they find quiet gets a {@code ping} it must answer within 4s, as does
+ * one the device may have slept with. Each connect attempt is bounded by a call timeout (covers DNS,
+ * which {@code connectTimeout} does not), so a hung attempt can never pin the connection; one that
+ * runs out retries on backoff, with no reauth. Auth failures recover on their own: the gateway
+ * rejects an expired-token upgrade with HTTP 401 (delivered to {@link Listener#onFailure}), a
+ * close before open of any code, or a {@code 1008} wiring-fault close; all trigger a single-flight
+ * reauth via {@link VaultController#reauth()}. On success the connection reopens with the fresh token
  * (streak-capped so a token the gateway keeps rejecting can't loop unthrottled), a transient
  * failure keeps backing off, and a definitive rejection (404/401/403) halts the chain.
  *
@@ -69,6 +73,14 @@ public final class Connection {
   private static final long TOKEN_REJECTED_RETRY_MS = TimeUnit.MINUTES.toMillis(5);
   /** How often an open socket's token is looked at: as often as the socket is pinged. */
   private static final long TOKEN_CHECK_MS = 20_000;
+  /** A gap this long between those checks means the device slept: the socket may be half-open. */
+  private static final long SLEEP_JUMP_MS = 2 * TOKEN_CHECK_MS;
+  /** Silence on an open socket, or age of a connecting one, before {@link #probe()} acts on it. */
+  private static final long PROBE_QUIET_MS = 5_000;
+  private static final long DEFAULT_WAIT_FOR_OPEN_MS = 3_000;
+  private static final String NOT_CONNECTED = "WebSocket not connected";
+  /** Answered with a {@code pong} frame by the gateway. */
+  private static final String PING = "{\"type\":\"ping\"}";
   /** Backs the {@link WsRequest} per-request timeouts and the reconnect schedule. */
   private static final ScheduledExecutorService SCHED =
       Executors.newScheduledThreadPool(
@@ -97,11 +109,17 @@ public final class Connection {
   private final Function<String, CompletableFuture<VaultController.ReauthOutcome>> reauthFn;
   private final Map<String, Set<Handler>> handlers = new ConcurrentHashMap<>();
   private final Set<Runnable> openListeners = ConcurrentHashMap.newKeySet();
+  /** Requests on the wire: any close of the socket fails them. */
   private final Set<CompletableFuture<Map<String, Object>>> pending = ConcurrentHashMap.newKeySet();
+  /** Requests waiting for a socket ({@link WsRequest#waitForOpen}): they outlive a failed try, and
+   *  end at a stop or a halt. */
+  private final Set<CompletableFuture<Map<String, Object>>> waiting = ConcurrentHashMap.newKeySet();
 
   /** Package-private test seams. */
   BiFunction<Request, WebSocketListener, WebSocket> socketFactory = CLIENT::newWebSocket;
   LongSupplier clock = System::currentTimeMillis;
+  /** How long a probed socket has to answer before it is taken for dead. */
+  long probeTimeoutMs = 4_000;
 
   private volatile WebSocket ws;
   private volatile boolean connected;
@@ -121,6 +139,12 @@ public final class Connection {
    *  login) and at each refresh it asked for. Wall-clock, so time spent suspended counts. */
   private volatile long tokenSinceMs;
   private ScheduledFuture<?> tokenCheck;
+  /** When the previous token check ran, by the wall clock. */
+  private volatile long lastTickMs;
+  /** When the current socket was created, opened or last heard from. */
+  private volatile long quietSinceMs;
+  /** The open socket's unanswered probe, if any: any frame clears it. */
+  private volatile Object pendingProbe;
 
   public Connection(String serviceUrl, VaultController vault) {
     this(serviceUrl, vault.getId(), vault.getMemberId(), vault::getAuthToken, vault::reauth);
@@ -142,22 +166,23 @@ public final class Connection {
   public synchronized void start() {
     stopped = false;
     reauthStreak = 0; // fresh start = fresh intent
-    tokenSinceMs = clock.getAsLong();
+    reconnectAttempt = 0;
+    tokenSinceMs = lastTickMs = clock.getAsLong();
     if (tokenCheck != null) tokenCheck.cancel(false);
-    tokenCheck =
-        SCHED.scheduleWithFixedDelay(this::refreshOldToken, TOKEN_CHECK_MS, TOKEN_CHECK_MS, TimeUnit.MILLISECONDS);
+    tokenCheck = SCHED.scheduleWithFixedDelay(this::tick, TOKEN_CHECK_MS, TOKEN_CHECK_MS, TimeUnit.MILLISECONDS);
     open();
   }
 
   /** Record that the vault minted a fresh token outside this connection's own timer (e.g. an HTTP
-   *  401 refresh): pushes out the next proactive refresh, and re-opens if the connection had halted
-   *  on a prior rejected reauth. */
-  synchronized void noteTokenRefreshed() {
-    tokenSinceMs = clock.getAsLong();
-    if (halted && !stopped && ws == null && (reconnectTask == null || reconnectTask.isDone())) {
-      reauthStreak = 0;
-      open();
+   *  401 refresh): pushes out the next proactive refresh, and wakes a connection halted on a prior
+   *  rejected reauth. */
+  void noteTokenRefreshed() {
+    boolean wake;
+    synchronized (this) {
+      tokenSinceMs = clock.getAsLong();
+      wake = halted;
     }
+    if (wake) networkAvailable();
   }
 
   public void stop() {
@@ -176,9 +201,11 @@ public final class Connection {
       w = this.ws;
       this.ws = null;
       connected = false;
+      pendingProbe = null;
     }
     if (w != null) w.close(1000, "client stop");
-    failPending("client stop");
+    fail(pending, "WebSocket closed: client stop");
+    fail(waiting, "WebSocket closed: client stop");
   }
 
   /**
@@ -194,30 +221,63 @@ public final class Connection {
 
   /**
    * OS-event entry point: connectivity is back (Android {@code onAvailable} /
-   * {@code onCapabilitiesChanged(VALIDATED)} / app resume). Reconnects now: opens directly when
-   * nothing is live, or cancels a connecting/half-dead socket and arms a one-shot reopen from its
-   * failure callback. Idempotent — a healthy connection is left alone, so calling it eagerly and
-   * repeatedly is safe (and covers drops that happen with no network change, e.g. a gateway
-   * restart, when wired to app resume).
+   * {@code onCapabilitiesChanged(VALIDATED)}). Reconnects now, with the backoff reset: opens
+   * directly when nothing is live, or cancels a connecting socket (it may be stuck on the old
+   * network) and arms a one-shot reopen from its failure callback. An open socket quiet for 5s is
+   * probed instead: a half-open one fails within 4s. Idempotent, so calling it eagerly and
+   * repeatedly is safe.
    */
   public void networkAvailable() {
+    reconnectNow(true);
+  }
+
+  /** {@link #networkAvailable()}'s work; {@code freshIntent} (an OS signal) also starts the reauth streak over. */
+  private void reconnectNow(boolean freshIntent) {
     WebSocket toCancel = null;
     synchronized (this) {
       if (stopped) return;
-      reauthStreak = 0; // fresh external event = fresh intent
-      if (reconnectTask != null) { // pending reconnect is superseded by an immediate open
-        reconnectTask.cancel(false);
-        reconnectTask = null;
-      }
-      WebSocket w = this.ws;
-      if (w == null) {
-        open();
-      } else if (!connected) {
-        reopenOnFailure = true; // consumed (once) by the cancelled socket's terminal callback
-        toCancel = w;
+      if (!connected) {
+        if (freshIntent) reauthStreak = 0;
+        reconnectAttempt = 0;
+        if (reconnectTask != null) { // pending reconnect is superseded by an immediate open
+          reconnectTask.cancel(false);
+          reconnectTask = null;
+        }
+        WebSocket w = this.ws;
+        if (w == null) {
+          open();
+        } else {
+          reopenOnFailure = true; // consumed (once) by the cancelled socket's terminal callback
+          toCancel = w;
+        }
       }
     }
     if (toCancel != null) toCancel.cancel();
+    else if (connected && clock.getAsLong() - quietSinceMs >= PROBE_QUIET_MS) armProbe();
+  }
+
+  /**
+   * App resume or user intent: makes sure the socket is live without aborting a handshake younger
+   * than 5s or a reauth in flight — those only have their backoff reset, so that if they fail the
+   * next try comes soon. Otherwise as {@link #networkAvailable()}: a quiet open socket is probed, a
+   * stuck connecting one replaced, a backoff-sleeping or halted connection woken. Unlike it, this
+   * never starts the reauth streak over, and does nothing once the streak is past its cap: requests
+   * sent often enough would otherwise keep alive the loop the cap ends, and every device of the
+   * vault shares the gateway's reauth budget. Idempotent.
+   */
+  public void probe() {
+    synchronized (this) {
+      if (stopped || reauthStreak > REAUTH_STREAK_CAP) return;
+      boolean underWay =
+          ws != null
+              ? !connected && clock.getAsLong() - quietSinceMs < PROBE_QUIET_MS
+              : (reconnectTask == null || reconnectTask.isDone()) && !halted; // a reauth in flight
+      if (underWay) {
+        reconnectAttempt = 0;
+        return;
+      }
+    }
+    reconnectNow(false);
   }
 
   /** Register a handler for a server message {@code type}; returns an unsubscribe handle. */
@@ -254,8 +314,9 @@ public final class Connection {
    * {@link WsRequest#send()} future completes with the first {@code terminalType} frame carrying
    * that id. A gateway {@code error} frame rejects with a {@link CodedException} (the frame's
    * {@code code}, or {@code WS_ERROR}); no reply within the timeout rejects with
-   * {@code WS_TIMEOUT}; a closed socket rejects immediately — and a socket close or failure
-   * mid-exchange rejects the in-flight future — with {@code CONNECTION_CLOSED}. An exception
+   * {@code WS_TIMEOUT}; a closed socket rejects immediately (after the wait, with {@link
+   * WsRequest#waitForOpen}) — and a socket close or failure mid-exchange rejects the in-flight
+   * future — with {@code CONNECTION_CLOSED}. An exception
    * thrown by an {@link WsRequest#onFrame} handler rejects with {@code HANDLER_ERROR}, the
    * throw as cause.
    */
@@ -270,6 +331,7 @@ public final class Connection {
     private String intermediateType;
     private Handler intermediateHandler;
     private long timeoutMs = 20_000;
+    private long waitOpenMs;
     private String cancelType;
 
     private WsRequest(String terminalType, Map<String, Object> msg) {
@@ -298,10 +360,27 @@ public final class Connection {
       return this;
     }
 
+    /** When the socket is not open, have it {@link #probe()}d and wait up to {@code ms} for it to
+     *  open before sending, instead of failing at once. A stopped connection still fails at once,
+     *  and a halt ends the wait. */
+    public WsRequest waitForOpen(long ms) {
+      this.waitOpenMs = Math.max(0, ms);
+      return this;
+    }
+
+    /** {@link #waitForOpen(long)} for 3 seconds. */
+    public WsRequest waitForOpen() {
+      return waitForOpen(DEFAULT_WAIT_FOR_OPEN_MS);
+    }
+
     public CompletableFuture<Map<String, Object>> send() {
-      String id = UUID.randomUUID().toString();
       CompletableFuture<Map<String, Object>> future = new CompletableFuture<>();
-      pending.add(future);
+      boolean open = isOpen();
+      if (!open && (waitOpenMs <= 0 || stopped)) {
+        future.completeExceptionally(new CodedException(NOT_CONNECTED, "CONNECTION_CLOSED"));
+        return future;
+      }
+      String id = UUID.randomUUID().toString();
 
       // Register before sending so a fast reply can't slip past the handlers.
       ReactiveValue.Subscription terminal =
@@ -327,6 +406,36 @@ public final class Connection {
                       new CodedException("onFrame handler threw: " + e, "HANDLER_ERROR", e));
                 }
               });
+      // Taken once: by the send or by the end of the wait. The send holds its lock until the frame is queued, and the
+      // end of the request reads `sent` under it: a cancel frame can only follow the request.
+      AtomicBoolean claimed = new AtomicBoolean();
+      AtomicBoolean sent = new AtomicBoolean();
+      Runnable transmit =
+          () -> {
+            synchronized (claimed) {
+              if (future.isDone() || !claimed.compareAndSet(false, true)) return;
+              pending.add(future); // before the send: a close racing it fails the future either way
+              waiting.remove(future);
+              Map<String, Object> withId = new LinkedHashMap<>(msg);
+              withId.put("id", id);
+              sent.set(Connection.this.send(withId));
+            }
+            if (!sent.get()) future.completeExceptionally(new CodedException(NOT_CONNECTED, "CONNECTION_CLOSED"));
+          };
+      if (!open) waiting.add(future);
+      // Armed before the request's own timer, so that it wins when both are due at once.
+      ScheduledFuture<?> waitTimer =
+          open
+              ? null
+              : SCHED.schedule(
+                  () -> {
+                    if (claimed.compareAndSet(false, true)) {
+                      future.completeExceptionally(new CodedException(NOT_CONNECTED, "CONNECTION_CLOSED"));
+                    }
+                  },
+                  Math.min(waitOpenMs, timeoutMs),
+                  TimeUnit.MILLISECONDS);
+      ReactiveValue.Subscription opened = open ? null : onOpen(transmit);
       ScheduledFuture<?> timer =
           SCHED.schedule(
               () -> future.completeExceptionally(
@@ -336,21 +445,27 @@ public final class Connection {
 
       future.whenComplete(
           (r, e) -> {
+            boolean wasSent;
+            synchronized (claimed) { // waits out a send under way
+              wasSent = sent.get();
+            }
             pending.remove(future);
+            waiting.remove(future);
             timer.cancel(false);
+            if (waitTimer != null) waitTimer.cancel(false);
+            if (opened != null) opened.close();
             terminal.close();
             error.close();
             if (intermediate != null) intermediate.close();
-            if (cancelType != null && future.isCancelled()) {
+            if (cancelType != null && future.isCancelled() && wasSent) {
               Connection.this.send(Json.obj("type", cancelType, "id", id));
             }
           });
 
-      Map<String, Object> withId = new LinkedHashMap<>(msg);
-      withId.put("id", id);
-      if (!Connection.this.send(withId)) {
-        future.completeExceptionally(new CodedException("WebSocket not connected", "CONNECTION_CLOSED"));
-      }
+      if (waitOpenMs > 0) probe();
+      if (open || isOpen()) transmit.run(); // re-checked: it may have opened before onOpen(transmit)
+      // stop() sets stopped before it fails what waits: one that ran since the check above may have missed this request
+      else if (stopped) future.completeExceptionally(new CodedException(NOT_CONNECTED, "CONNECTION_CLOSED"));
       return future;
     }
   }
@@ -371,6 +486,7 @@ public final class Connection {
     String url =
         wsBase + "/api/ws?token=" + token + "&vid=" + vaultId + "&mid=" + memberId
             + "&" + Consts.QUERY_API_VERSION + "=" + Consts.API_VERSION;
+    quietSinceMs = clock.getAsLong();
     this.ws = socketFactory.apply(new Request.Builder().url(url).build(), new Listener(gen, token));
   }
 
@@ -434,6 +550,7 @@ public final class Connection {
     refreshToken(failedToken)
         .whenComplete(
             (outcome, err) -> {
+              String halt = null;
               synchronized (Connection.this) {
                 if (stopped || gen != generation) return;
                 if (err != null || outcome == null) {
@@ -456,16 +573,19 @@ public final class Connection {
                     break;
                   case REJECTED:
                     halted = true;
+                    halt = "rejected";
                     System.err.println(
                         "[Connection] reauth rejected (404/401/403/426 — account/member problem)"
                             + " — connection halted");
                     break;
                   case REVOKED:
                     halted = true;
+                    halt = "revoked";
                     System.err.println("[Connection] member revoked — connection halted");
                     break;
                 }
               }
+              if (halt != null) fail(waiting, "WebSocket halted: reauth " + halt);
             });
   }
 
@@ -486,8 +606,41 @@ public final class Connection {
             });
   }
 
+  /** Every 20s while started: refreshes an old token, and probes a socket the device may have
+   *  slept with (OkHttp's pings would take up to 40s more to notice). */
+  void tick() {
+    long now = clock.getAsLong();
+    boolean slept = now - lastTickMs > SLEEP_JUMP_MS;
+    lastTickMs = now;
+    if (slept) armProbe();
+    refreshOldToken();
+  }
+
   void refreshOldToken() {
     if (isTokenDue(connected, clock.getAsLong() - tokenSinceMs)) refreshToken(null);
+  }
+
+  /** Pings the open socket and fails it if nothing comes back within {@link #probeTimeoutMs}. */
+  private void armProbe() {
+    Object token = new Object();
+    WebSocket w;
+    synchronized (this) {
+      w = ws;
+      if (pendingProbe != null || w == null || !connected) return;
+      pendingProbe = token;
+    }
+    w.send(PING);
+    SCHED.schedule(
+        () -> {
+          synchronized (this) {
+            if (pendingProbe != token) return; // answered, or another socket opened since
+            pendingProbe = null;
+            if (ws != w) return;
+          }
+          w.cancel(); // half-open: into the reconnect path
+        },
+        probeTimeoutMs,
+        TimeUnit.MILLISECONDS);
   }
 
   /** Whether a token of this age is refreshed now: only on an open socket (one that is reconnecting
@@ -496,10 +649,10 @@ public final class Connection {
     return socketOpen && tokenAgeMs >= TOKEN_REFRESH_MS;
   }
 
-  /** Rejects all in-flight request futures: the gateway replies on the connection a request
-   *  arrived on, so once that socket is gone no reply is coming. Completed futures no-op. */
-  private void failPending(String message) {
-    for (CompletableFuture<Map<String, Object>> f : pending) {
+  /** Rejects these requests. For the ones on the wire: the gateway replies on the connection a
+   *  request arrived on, so once that socket is gone no reply is coming. Completed futures no-op. */
+  private static void fail(Set<CompletableFuture<Map<String, Object>>> requests, String message) {
+    for (CompletableFuture<Map<String, Object>> f : requests) {
       f.completeExceptionally(new CodedException(message, "CONNECTION_CLOSED"));
     }
   }
@@ -526,7 +679,8 @@ public final class Connection {
         reopenOnFailure = false;
         reauthStreak = 0; // a real open clears the reauth-loop streak
         opened = true;
-        openedAtMs = clock.getAsLong();
+        openedAtMs = quietSinceMs = clock.getAsLong();
+        pendingProbe = null;
       }
       // Backoff is reset on close (stability-gated at the close site), NOT here — resetting
       // here would let an accept-then-immediately-die cycle hot-loop at the 250ms floor.
@@ -541,6 +695,9 @@ public final class Connection {
 
     @Override
     public void onMessage(WebSocket webSocket, String text) {
+      if (webSocket != ws) return; // replaced or stop()ed: its requests were already failed
+      quietSinceMs = clock.getAsLong();
+      pendingProbe = null; // any frame answers a probe
       dispatch(text);
     }
 
@@ -565,7 +722,7 @@ public final class Connection {
       }
       // After connected=false: a send() racing this close either sees the flag (fails fast) or
       // its already-registered future is failed here — no request can slip through unrejected.
-      failPending("WebSocket closed: " + code + " " + reason);
+      fail(pending, "WebSocket closed: " + code + " " + reason);
       if (isStopped) return;
       if (code == 1008 || code == 4001) {
         // 1008 is a policy/wiring-fault close (the gateway rejects expired auth at the HTTP
@@ -600,7 +757,7 @@ public final class Connection {
         wasOpened = opened;
         uptimeMs = clock.getAsLong() - openedAtMs;
       }
-      failPending("WebSocket failure: " + t);
+      fail(pending, "WebSocket failure: " + t);
       if (isStopped) return;
       if (response != null) ApiClient.noteRefusal(response);
       int status = response != null ? response.code() : 0;
@@ -617,6 +774,10 @@ public final class Connection {
         return;
       }
       if (!wasOpened) {
+        if (response == null && t instanceof InterruptedIOException) {
+          scheduleReconnect(false); // the handshake ran out of time: the network, not the token
+          return;
+        }
         // Failure-before-open without an auth status (transport error during upgrade): the TS
         // original reauths here too — a token rejected in a way that surfaces as a plain
         // transport failure otherwise needs a full backoff cycle before the 401 path is hit.

@@ -160,12 +160,15 @@ cm.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
 });
 ```
 
-Requires `ACCESS_NETWORK_STATE`. Also call `conn.networkAvailable()` from `onResume()` — it
-covers drops that happen with no network change (e.g. a gateway restart while the app sits in
-the background). `networkLost()` kills the transport at once instead of waiting minutes for TCP
-timeouts; `networkAvailable()` reconnects immediately, or cancels a half-dead attempt and
-retries once. Auth-expiry recovery (401 upgrade rejection / `1008` close → reauth → reopen)
-stays automatic and needs no wiring.
+Requires `ACCESS_NETWORK_STATE`. Also call `conn.probe()` from `onResume()` — it covers drops
+that happen with no network change (e.g. a gateway restart while the app sits in the
+background), and leaves a handshake or reauth already under way alone. `networkLost()` kills the
+transport at once instead of waiting minutes for TCP timeouts; `networkAvailable()` reconnects
+immediately, or cancels a half-dead attempt and retries once. On a socket that looks open but has
+been quiet, both send a `ping` it must answer within 4 s, as the connection also does after the
+device slept. Search and LLM requests made while the socket is down wait up to 3 s for it.
+Auth-expiry recovery (401 upgrade rejection / `1008` close → reauth → reopen) stays automatic and
+needs no wiring.
 
 ## Staying current (collection watch)
 

@@ -93,7 +93,7 @@ class CollectionControllerTest {
 
   private static Tasker.DownloadResult blob(String type, String key, Object value, int version, int builtOn) {
     CollectionController scratch = CollectionController.createNew("c", type, null, "member");
-    scratch.setInitialVersion(builtOn);
+    if (builtOn > 0) scratch.setInitialVersion(builtOn, scratch.serialize()); // a new collection is at 0 already
     if (key != null) scratch.content().set(key, value);
     return new Tasker.DownloadResult("e", scratch.serialize(), version);
   }
@@ -136,6 +136,115 @@ class CollectionControllerTest {
     assertTrue(c.pullIfNewer(8).join());
     assertEquals("theirs", kv.get("k"));
     assertEquals(8, c.getVersion());
+  }
+
+  @Test
+  void aSaveTheGatewayTookAtOrBelowItsPinIsRefusedAndItsEditsStayPending() {
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob("k", "a", 5));
+    CollectionController c = collection(remote);
+    KVContent kv = c.load(NO_SOCKET, false).join();
+
+    remote.onUpload = () -> stored(5); // the answer that would let an older save pass as this one
+    kv.set("k", "b");
+    assertEquals("COLLECTION_ROLLBACK", codeOf(assertThrows(CompletionException.class, () -> c.flush().join())));
+    assertTrue(kv.hasPending());
+    assertEquals(5, c.getVersion());
+  }
+
+  @Test
+  void aPullTakesNoOtherSaveUnderTheVersionItHolds() {
+    FakeRemote remote = new FakeRemote();
+    Tasker.DownloadResult loaded = blob("k", "mine", 5);
+    remote.onDownload = () -> CompletableFuture.completedFuture(loaded);
+    CollectionController c = collection(remote);
+    KVContent kv = c.load(NO_SOCKET, false).join();
+
+    assertFalse(c.pullIfNewer(6).join()); // a replica behind the frame: the save held, nothing to take
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob("k", "other", 5));
+    assertEquals("COLLECTION_ROLLBACK", codeOf(assertThrows(CompletionException.class, () -> c.pullIfNewer(6).join())));
+    assertEquals("mine", kv.get("k"));
+
+    // A save of its own is the one held from then on.
+    remote.onUpload = () -> stored(6);
+    kv.set("k", "mine too");
+    c.flush().join();
+    byte[] sent = (byte[]) remote.uploaded().get(0)[0];
+    remote.onDownload = () -> CompletableFuture.completedFuture(new Tasker.DownloadResult("e", sent, 6));
+    assertFalse(c.pullIfNewer(7).join());
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob("k", "other", 6));
+    assertEquals("COLLECTION_ROLLBACK", codeOf(assertThrows(CompletionException.class, () -> c.pullIfNewer(7).join())));
+    assertEquals("mine too", kv.get("k"));
+  }
+
+  @Test
+  void aPullHoldsTheSaveItMerged() {
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob("k", "mine", 5));
+    CollectionController c = collection(remote);
+    KVContent kv = c.load(NO_SOCKET, false).join();
+
+    Tasker.DownloadResult theirs = blob("KV", "k", "theirs", 6, 5);
+    remote.onDownload = () -> CompletableFuture.completedFuture(theirs);
+    assertTrue(c.pullIfNewer(6).join());
+    assertFalse(c.pullIfNewer(7).join()); // a replica behind the frame: the save held
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob("KV", "k", "other", 6, 5));
+    assertEquals("COLLECTION_ROLLBACK", codeOf(assertThrows(CompletionException.class, () -> c.pullIfNewer(7).join())));
+    assertEquals("theirs", kv.get("k"));
+  }
+
+  @Test
+  void anUploadOvertakenByAPullLowersNothingTheNextPullMustFollow() {
+    // The gateway answers ours as 6 after a pull brought 9: an old save built on 6 must not then pass as newer.
+    FakeRemote remote = new FakeRemote();
+    AtomicReference<Tasker.DownloadResult> server = new AtomicReference<>(blob("k", "a", 5));
+    remote.onDownload = () -> CompletableFuture.completedFuture(server.get());
+    CompletableFuture<Tasker.UploadResult> upload = new CompletableFuture<>();
+    remote.onUpload = () -> upload;
+    CollectionController c = collection(remote);
+    KVContent kv = c.load(NO_SOCKET, false).join();
+    kv.set("k", "b");
+    CompletableFuture<Void> saving = c.save();
+    server.set(blob("KV", "k", "latest", 9, 8));
+    c.pullIfNewer(9).join();
+    upload.complete(new Tasker.UploadResult(6, "e", 0, 0));
+    saving.join();
+
+    server.set(blob("KV", "k", "old", 10, 6));
+    assertEquals("COLLECTION_ROLLBACK", codeOf(assertThrows(CompletionException.class, () -> c.pullIfNewer(10).join())));
+    assertEquals(9, c.getVersion());
+    assertEquals("latest", kv.get("k"), "the old save was merged");
+    c.dispose();
+  }
+
+  @Test
+  void aPullOfTheVersionAnUploadIsThenGivenMustHaveBroughtThatUpload() {
+    for (boolean honest : new boolean[] {true, false}) {
+      FakeRemote remote = new FakeRemote();
+      AtomicReference<Tasker.DownloadResult> server = new AtomicReference<>(blob("k", "a", 5));
+      remote.onDownload = () -> CompletableFuture.completedFuture(server.get());
+      CompletableFuture<Tasker.UploadResult> upload = new CompletableFuture<>();
+      remote.onUpload = () -> upload;
+      CollectionController c = collection(remote);
+      KVContent kv = c.load(NO_SOCKET, false).join();
+      kv.set("k", "b");
+      CompletableFuture<Void> saving = c.save();
+      // The frame for 6 beats the gateway's answer. 6 is ours, or a save on 5 that lost the compare-and-swap to ours.
+      byte[] ours = (byte[]) remote.uploaded().get(0)[0];
+      server.set(honest ? new Tasker.DownloadResult("e", ours, 6) : blob("KV", "k", "theirs", 6, 5));
+      c.pullIfNewer(6).join();
+      upload.complete(new Tasker.UploadResult(6, "e", 0, 0));
+
+      if (honest) {
+        saving.join();
+        assertNull(kv.getPendingChanges());
+      } else {
+        assertEquals("COLLECTION_ROLLBACK", codeOf(assertThrows(CompletionException.class, saving::join)));
+        assertEquals(Collections.singleton("k"), kv.getPendingChanges().keySet(), "refused, the edit stays pending");
+      }
+      assertEquals(6, c.getVersion());
+      c.dispose();
+    }
   }
 
   @Test
@@ -301,6 +410,8 @@ class CollectionControllerTest {
     server.set(blob("k", "c", 7));
     c.pullIfNewer(7).join(); // merged with our edit still pending: b laid over c
     assertEquals("b", kv.get("k"));
+    // Gone by the time the gateway answers: from here b would go out with the next save, over c.
+    remote.onDownload = () -> refused("offline", "NETWORK");
 
     upload.complete(new Tasker.UploadResult(6, "e", 0, 0));
     saving.join();
@@ -308,6 +419,7 @@ class CollectionControllerTest {
     assertEquals("c", kv.get("k"), "the later version wins the key both changed");
     assertEquals(7, c.getVersion());
     assertNull(kv.getPendingChanges());
+    assertFalse(c.hasFailedSave());
     c.dispose();
   }
 

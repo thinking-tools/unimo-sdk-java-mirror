@@ -28,6 +28,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * Port of {@code sdk/ts/src_ts/client/Vault.ts}: login, the held manifest and what this member's
@@ -472,7 +473,9 @@ public final class VaultController {
             this::reauth)
         .thenApply(
             resp -> {
-              Map<String, Object> body = resp.ok() ? resp.jsonObject() : null;
+              // HTTP_<status>: a 5xx (the gateway's own 503, a proxy's 502) is one the watch asks again (Tasker#isTransient)
+              if (!resp.ok()) throw new CodedException("Manifest fetch failed: " + resp.status, "HTTP_" + resp.status);
+              Map<String, Object> body = resp.jsonObject();
               if (body == null || !Boolean.TRUE.equals(body.get("ok")) || !(body.get("manifests") instanceof List)) {
                 throw new CodedException("Manifest fetch failed: " + resp.status, "MANIFEST_FETCH_FAILED");
               }
@@ -702,72 +705,83 @@ public final class VaultController {
     byte[] newVaultKey = AEAD.generateRawAEADKeyData();
     byte[] newManagerKey = Members.getManagerKey(newVaultKey);
     byte[] newCollectionsKey = Members.getCollectionsKey(newVaultKey);
-    Map<String, Object> payload = payload();
-    long newEpoch = keyEpoch(payload) + 1;
+    boolean moved = false;
+    try {
+      Map<String, Object> payload = payload();
+      long newEpoch = keyEpoch(payload) + 1;
 
-    // The manager-only area moves under the new managersKey: the rotation would otherwise orphan it
-    // under the discarded one.
-    Object managerOnlyArea = payload.get("managerOnlyArea");
-    if (managerOnlyArea instanceof String && !((String) managerOnlyArea).isEmpty()) {
-      byte[] areaPlain = AEAD.decrypt(managersKey, Helpers.fromBase64((String) managerOnlyArea));
-      managerOnlyArea = Helpers.base64(AEAD.encrypt(newManagerKey, areaPlain));
-    }
+      // The manager-only area moves under the new managersKey: the rotation would otherwise orphan it
+      // under the discarded one.
+      Object managerOnlyArea = payload.get("managerOnlyArea");
+      if (managerOnlyArea instanceof String && !((String) managerOnlyArea).isEmpty()) {
+        byte[] areaPlain = AEAD.decrypt(managersKey, Helpers.fromBase64((String) managerOnlyArea));
+        try {
+          managerOnlyArea = Helpers.base64(AEAD.encrypt(newManagerKey, areaPlain));
+        } finally {
+          Arrays.fill(areaPlain, (byte) 0); // it holds the account seed
+        }
+      }
 
-    List<Object> rewrappedSlots = new ArrayList<>();
-    Map<Object, Object> roles = new HashMap<>();
-    for (Object so : newSlots) {
-      @SuppressWarnings("unchecked")
-      Map<String, Object> slot = new HashMap<>((Map<String, Object>) so); // a copy: the held slot stays as it is
-      Map<String, Object> detail = Validators.getMemberFromMemberSlots(newDetails, slot.get("memberId"));
-      if (detail == null) throw new CodedException("Missing detail for " + slot.get("memberId"), "MISSING_DETAIL");
-      CryptoPQ.Encapsulated enc = CryptoPQ.encapsulate(Helpers.fromBase64((String) detail.get("memberKemPubkey")));
-      // The slot's role is public, so any other role comes from the list; but any manager writes the list
-      // unchecked, while the gateway lets only an OWNER make or unmake an OWNER in a slot: OWNER is the slot's.
-      Object held = slot.get("memberRole");
-      String listed = (String) detail.get("memberRole");
-      String role = Consts.ROLE_OWNER.equals(held) || Consts.ROLE_OWNER.equals(listed) ? (String) held : listed;
-      byte[] roleKey = CryptoUtils.deriveKeyForRole(role, newVaultKey);
-      byte[] wrapped = AEAD.encrypt(enc.sharedSecret, roleKey);
-      if (roleKey != newVaultKey) Arrays.fill(roleKey, (byte) 0); // never zero the shared master-key reference
-      Arrays.fill(enc.sharedSecret, (byte) 0);
-      roles.put(slot.get("memberId"), role);
-      slot.put("memberRole", role);
-      slot.put("memberKemCiphertext", Helpers.base64(enc.cipherText));
-      slot.put("memberVaultKeyWrapped", Helpers.base64(wrapped));
-      slot.put("updatedAt", System.currentTimeMillis());
-      rewrappedSlots.add(slot);
-    }
-    // The list says what the slots say, or it shows a role the keys do not have.
-    List<Map<String, Object>> memberList = new ArrayList<>();
-    for (Map<String, Object> d : newDetails) {
-      Map<String, Object> detail = new HashMap<>(d); // a copy: the held list stays as it is
-      detail.put("memberRole", roles.getOrDefault(d.get("memberId"), d.get("memberRole")));
-      memberList.add(detail);
-    }
-    String managerOnlyMemberList = Members.encryptMemberList(memberList, newManagerKey);
-    // Each collection gets a new key with the vault's, so what is written from now on is under keys a removed
-    // device never had; the earlier ones stay for what is not saved again yet (it is rewritten whole when it is).
-    List<Object> minimal = new ArrayList<>();
-    for (CollectionController c : listedCollections) {
-      List<byte[]> keys = new ArrayList<>();
-      keys.add(AEAD.generateRawAEADKeyData());
-      keys.addAll(c.keys());
-      minimal.add(c.minimalMap(keys));
-    }
-    String collectionsEncrypted = encryptList(newCollectionsKey, minimal);
+      List<Object> rewrappedSlots = new ArrayList<>();
+      Map<Object, Object> roles = new HashMap<>();
+      for (Object so : newSlots) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> slot = new HashMap<>((Map<String, Object>) so); // a copy: the held slot stays as it is
+        Map<String, Object> detail = Validators.getMemberFromMemberSlots(newDetails, slot.get("memberId"));
+        if (detail == null) throw new CodedException("Missing detail for " + slot.get("memberId"), "MISSING_DETAIL");
+        CryptoPQ.Encapsulated enc = CryptoPQ.encapsulate(Helpers.fromBase64((String) detail.get("memberKemPubkey")));
+        // The slot's role is public, so any other role comes from the list; but any manager writes the list
+        // unchecked, while the gateway lets only an OWNER make or unmake an OWNER in a slot: OWNER is the slot's.
+        Object held = slot.get("memberRole");
+        String listed = (String) detail.get("memberRole");
+        String role = Consts.ROLE_OWNER.equals(held) || Consts.ROLE_OWNER.equals(listed) ? (String) held : listed;
+        byte[] roleKey = CryptoUtils.deriveKeyForRole(role, newVaultKey);
+        byte[] wrapped = AEAD.encrypt(enc.sharedSecret, roleKey);
+        if (roleKey != newVaultKey) Arrays.fill(roleKey, (byte) 0); // never zero the shared master-key reference
+        Arrays.fill(enc.sharedSecret, (byte) 0);
+        roles.put(slot.get("memberId"), role);
+        slot.put("memberRole", role);
+        slot.put("memberKemCiphertext", Helpers.base64(enc.cipherText));
+        slot.put("memberVaultKeyWrapped", Helpers.base64(wrapped));
+        slot.put("updatedAt", System.currentTimeMillis());
+        rewrappedSlots.add(slot);
+      }
+      // The list says what the slots say, or it shows a role the keys do not have.
+      List<Map<String, Object>> memberList = new ArrayList<>();
+      for (Map<String, Object> d : newDetails) {
+        Map<String, Object> detail = new HashMap<>(d); // a copy: the held list stays as it is
+        detail.put("memberRole", roles.getOrDefault(d.get("memberId"), d.get("memberRole")));
+        memberList.add(detail);
+      }
+      String managerOnlyMemberList = Members.encryptMemberList(memberList, newManagerKey);
+      // Each collection gets a new key with the vault's, so what is written from now on is under keys a removed
+      // device never had; the earlier ones stay for what is not saved again yet (it is rewritten whole when it is).
+      List<Object> minimal = new ArrayList<>();
+      for (CollectionController c : listedCollections) {
+        List<byte[]> keys = new ArrayList<>();
+        keys.add(AEAD.generateRawAEADKeyData());
+        keys.addAll(c.keys());
+        minimal.add(c.minimalMap(keys));
+      }
+      String collectionsEncrypted = encryptList(newCollectionsKey, minimal);
 
-    // The move to the new key: nothing from here on can fail.
-    if (managerOnlyArea != null) payload.put("managerOnlyArea", managerOnlyArea);
-    payload.put("managerOnlyMemberList", managerOnlyMemberList);
-    payload.put("collectionsEncrypted", collectionsEncrypted);
-    payload.put("memberSlots", rewrappedSlots);
-    payload.put("keyEpoch", newEpoch);
-    // newVaultKey is retained as aeadVaultKey (not zeroed): unlike the TS WebCrypto path that
-    // imports a copy then wipes the raw, this port uses the raw bytes directly as the key.
-    this.aeadVaultKey = newVaultKey;
-    this.managersKey = newManagerKey;
-    this.collectionsKey = newCollectionsKey;
-    this.memberList = memberList;
+      // The move to the new key: nothing from here on can fail.
+      if (managerOnlyArea != null) payload.put("managerOnlyArea", managerOnlyArea);
+      payload.put("managerOnlyMemberList", managerOnlyMemberList);
+      payload.put("collectionsEncrypted", collectionsEncrypted);
+      payload.put("memberSlots", rewrappedSlots);
+      payload.put("keyEpoch", newEpoch);
+      // newVaultKey is retained as aeadVaultKey (not zeroed): unlike the TS WebCrypto path that
+      // imports a copy then wipes the raw, this port uses the raw bytes directly as the key.
+      this.aeadVaultKey = newVaultKey;
+      this.managersKey = newManagerKey;
+      this.collectionsKey = newCollectionsKey;
+      this.memberList = memberList;
+      moved = true;
+    } finally {
+      // A rotation that fails keeps none of them: on success they are the vault's keys from now on.
+      if (!moved) for (byte[] k : new byte[][] {newVaultKey, newManagerKey, newCollectionsKey}) Arrays.fill(k, (byte) 0);
+    }
   }
 
   /** Add a member by its KEM+DSA public keys (rotates keys, re-wraps for all, PUTs the manifest).
@@ -946,7 +960,7 @@ public final class VaultController {
         .upload(this, col.getId(), blob, col.getEncKey(), 0)
         .thenCompose(
             up -> {
-              col.setInitialVersion(up.version);
+              col.setInitialVersion(up.version, blob);
               return saveUpdate(() -> list(col));
             })
         .whenComplete(
@@ -1205,14 +1219,27 @@ public final class VaultController {
             });
   }
 
+  /** What {@link Invites#deriveInviteId} makes, and the gateway takes. */
+  private static final Pattern INVITE_ID = Pattern.compile("[0-9a-f]{32}");
+
+  /** An invite's gateway path. Any manager can list an invite in the manager area, and {@code ../} in its id would
+   *  send this device's bearer token to another path. */
+  private static String invitePath(String inviteId) {
+    if (inviteId == null || !INVITE_ID.matcher(inviteId).matches()) {
+      throw new CodedException("Not an invite id", "INVALID_INVITE_ID");
+    }
+    return "/api/auth/invite/" + inviteId;
+  }
+
   /** Fetch the sealed claim, verify proof-of-possession, enrol the member (rotates keys), prune
    *  the invite, and delete the server record. Returns the new member slot. */
   public CompletableFuture<Map<String, Object>> finalizeInvite(String inviteId) {
+    String path = invitePath(inviteId);
     Map<String, Object> pending = getPendingInvite(inviteId);
     if (pending == null) throw new CodedException("No pending invite for this inviteId", "NO_PENDING_INVITE");
     byte[] inviteSecret = Helpers.fromBase64((String) pending.get("inviteSecret"));
     String role = (String) pending.get("role");
-    return invokeAuthed("GET", "/api/auth/invite/" + inviteId, null)
+    return invokeAuthed("GET", path, null)
         .thenCompose(
             resp -> {
               Map<String, Object> got = resp.ok() ? resp.jsonObject() : null;
@@ -1236,15 +1263,14 @@ public final class VaultController {
                   null);
             })
         .thenCompose(slot -> removePendingInvite(inviteId).thenApply(x -> slot))
-        .thenCompose(
-            slot ->
-                invokeAuthed("DELETE", "/api/auth/invite/" + inviteId, null).exceptionally(e -> null).thenApply(x -> slot));
+        .thenCompose(slot -> invokeAuthed("DELETE", path, null).exceptionally(e -> null).thenApply(x -> slot));
   }
 
   /** Cancel a pending invite: prune it from the manager area and delete the server record. */
   public CompletableFuture<Void> cancelInvite(String inviteId) {
+    String path = invitePath(inviteId);
     return removePendingInvite(inviteId)
-        .thenCompose(x -> invokeAuthed("DELETE", "/api/auth/invite/" + inviteId, null))
+        .thenCompose(x -> invokeAuthed("DELETE", path, null))
         .thenAccept(
             resp -> {
               if (!resp.ok()) throw new CodedException("cancelInvite failed: " + resp.status, "INVITE_CANCEL_FAILED");

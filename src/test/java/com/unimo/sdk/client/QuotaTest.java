@@ -74,7 +74,7 @@ class QuotaTest {
     account.tasker().onStorageFull = told::incrementAndGet;
     gateway.storageFull = true;
 
-    assertEquals("STORAGE_FULL", codeOf(account.upload("file", new byte[3], new byte[32], null)));
+    assertEquals("STORAGE_FULL", codeOf(account.upload(String.format("%064x", 1), new byte[3], new byte[32], null)));
     assertEquals(1, told.get());
   }
 

@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -52,6 +53,10 @@ final class StandInGateway {
   volatile int answerNextPutWith;
   /** When set: the next manifest PUT is kept, then answered 503, as a proxy that timed out after the gateway committed. */
   volatile boolean loseNextPutAnswer;
+  /** When non-0: the next manifest GET is answered with this HTTP status (once). */
+  volatile int nextManifestGetStatus;
+  /** The headers the gateway's user auth checks, as the last logout carried them. */
+  final Map<String, String> logoutAuth = new ConcurrentHashMap<>();
   /** Every request, as "METHOD /path". */
   final List<String> requests = new CopyOnWriteArrayList<>();
   private final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -65,6 +70,12 @@ final class StandInGateway {
     server.createContext(
         "/",
         exchange -> {
+          if (exchange.getRequestURI().getPath().equals("/api/auth/logout")) { // before it is listed: a test waits for that
+            for (String name : Arrays.asList("Authorization", "x-vault-id", "x-member-id")) {
+              String value = exchange.getRequestHeaders().getFirst(name);
+              if (value != null) logoutAuth.put(name, value);
+            }
+          }
           requests.add(exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath());
           byte[] file = "GET".equals(exchange.getRequestMethod()) ? files.get(exchange.getRequestURI().getPath()) : null;
           if (file != null) {
@@ -82,8 +93,9 @@ final class StandInGateway {
             files.put(exchange.getRequestURI().getPath(), raw); // served back by the GET above
           }
           String body = new String(raw, "UTF-8");
+          String pinned = exchange.getRequestHeaders().getFirst(Consts.HEADER_EXPECTED_VERSION);
           Map<String, Object> answer =
-              answer(exchange.getRequestMethod(), exchange.getRequestURI().getPath(), exchange.getRequestURI().getQuery(), body);
+              answer(exchange.getRequestMethod(), exchange.getRequestURI().getPath(), exchange.getRequestURI().getQuery(), body, pinned);
           byte[] reply = Helpers.utf8(Json.canonical(answer));
           exchange.sendResponseHeaders(((Number) answer.get("statusCode")).intValue(), reply.length);
           exchange.getResponseBody().write(reply);
@@ -116,7 +128,7 @@ final class StandInGateway {
     return manifests.get(manifests.size() - 1);
   }
 
-  private synchronized Map<String, Object> answer(String method, String path, String query, String body) {
+  private synchronized Map<String, Object> answer(String method, String path, String query, String body, String pinned) {
     int version = manifests.size();
     if (path.equals("/api/auth/register")) {
       manifests.add(Json.parseObject(body));
@@ -153,6 +165,7 @@ final class StandInGateway {
       refreshed.put("quota", quota);
       return refreshed;
     }
+    if (path.equals("/api/auth/logout")) return answer(200, true);
     if (path.startsWith("/api/billing/")) {
       Map<String, Object> page = answer(200, true);
       page.put("url", billingUrl);
@@ -169,9 +182,15 @@ final class StandInGateway {
         nextStoragePutStatus = 0;
         return answer(status, false);
       }
-      return storageFull ? answer(402, false) : stored(201, 1);
+      // A save is stored on the version it was pinned to, as the gateway's compare-and-swap does.
+      return storageFull ? answer(402, false) : stored(201, pinned == null ? 1 : Integer.parseInt(pinned) + 1);
     }
     if (method.equals("GET")) {
+      if (nextManifestGetStatus != 0) {
+        int status = nextManifestGetStatus;
+        nextManifestGetStatus = 0;
+        return answer(status, false);
+      }
       // Version n is manifests[n - 1]. Without `after`: the latest only.
       Map<String, Object> held = answer(200, true);
       held.put("version", version);

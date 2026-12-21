@@ -2,11 +2,14 @@ package com.unimo.sdk.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.shared.Json;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -91,5 +94,40 @@ class TaskerWatchTest {
     // An up-to-date probe must stay silent, or every reconnect would trigger an app-side sync;
     // the id tells each consumer whether the change is theirs (null = the manifest).
     assertEquals(Arrays.asList(null, "changed"), notified);
+  }
+
+  private static CompletableFuture<Boolean> failed(Throwable e) {
+    CompletableFuture<Boolean> f = new CompletableFuture<>();
+    f.completeExceptionally(e);
+    return f;
+  }
+
+  @Test
+  void aRefreshTheGatewayDidNotAnswerIsAskedAgainAndOneItRefusedIsNot() throws Exception {
+    List<ConnectionRecoveryTest.FakeSocket> sockets = new CopyOnWriteArrayList<>();
+    Connection c = ConnectionRecoveryTest.fakeConnection(sockets);
+    sockets.get(0).open(); // a retry waits for an open socket: a closed one catches up when it reopens
+    Tasker t = new Tasker("http://localhost", c);
+    List<Integer> unanswered = new CopyOnWriteArrayList<>();
+    List<Integer> refused = new CopyOnWriteArrayList<>();
+    Tasker.VaultWatch w = t.hook("v1", new Rec(false));
+    w.files.put("notes", known -> {
+      unanswered.add(known);
+      return unanswered.size() == 1 ? failed(new IOException("offline")) : CompletableFuture.completedFuture(false);
+    });
+    w.files.put("history", known -> {
+      refused.add(known);
+      return failed(new CodedException("no", "HTTP_403"));
+    });
+
+    t.route(Json.obj("vaultId", "v1", "kind", "blob_put", "fileId", "notes", "version", 7L));
+    t.route(Json.obj("vaultId", "v1", "kind", "blob_put", "fileId", "history", "version", 7L));
+
+    long deadline = System.currentTimeMillis() + 5_000;
+    while (unanswered.size() < 2 && System.currentTimeMillis() < deadline) Thread.sleep(20);
+    Thread.sleep(300); // a retry of the refused one would be due by now too
+    assertEquals(Arrays.asList(7, 7), unanswered); // asked again for the version the frame announced
+    assertEquals(Arrays.asList(7), refused);
+    c.stop();
   }
 }

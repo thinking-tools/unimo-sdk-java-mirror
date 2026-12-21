@@ -156,7 +156,8 @@ public final class Search {
   /** Full search with {@code options}; see {@link #search(String, Consumer)}. */
   public CompletableFuture<Response> search(String query, Options options, Consumer<List<String>> onSuggestions) {
     String q = requireQuery(query);
-    Connection.WsRequest req = connection.request("search:results", frame("search:query", q, null, options));
+    Connection.WsRequest req =
+        connection.request("search:results", frame("search:query", q, null, options)).waitForOpen();
     if (onSuggestions != null) {
       req.onFrame("search:suggestions", m -> onSuggestions.accept(parseSuggestions(m)));
     }
@@ -168,6 +169,7 @@ public final class Search {
     String q = requireQuery(query);
     return connection
         .request("search:results", frame("search:query", q, "images", options))
+        .waitForOpen()
         .send()
         .thenApply(Search::parseImageResponse);
   }

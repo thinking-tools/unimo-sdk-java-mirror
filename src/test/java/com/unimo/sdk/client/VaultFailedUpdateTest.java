@@ -83,6 +83,30 @@ class VaultFailedUpdateTest {
   }
 
   @Test
+  void anInviteIdThatIsNotOneIsRefusedUnsentAndTheInviteKept() throws Exception {
+    VaultController vault = login();
+    String aimed = "../../storage/x"; // any manager can list an invite: this one aims the token elsewhere
+    await(invite(vault, aimed));
+    int sent = gateway.requests.size();
+
+    assertEquals("INVALID_INVITE_ID", assertThrows(CodedException.class, () -> vault.finalizeInvite(aimed)).getCode());
+    assertEquals("INVALID_INVITE_ID", assertThrows(CodedException.class, () -> vault.cancelInvite(aimed)).getCode());
+    assertEquals(sent, gateway.requests.size(), "a request went out");
+    assertNotNull(vault.getPendingInvite(aimed), "an invite was pruned on a refused cancel");
+  }
+
+  @Test
+  void anInviteIdAsInvitesMakeThemGoesToItsPath() throws Exception {
+    VaultController vault = login();
+    String id = Invites.deriveInviteId(CryptoUtils.generateRandomBytes(32));
+    await(invite(vault, id));
+
+    ExecutionException unclaimed = assertThrows(ExecutionException.class, () -> await(vault.finalizeInvite(id)));
+    assertEquals("INVITE_NOT_CLAIMED", ((CodedException) unclaimed.getCause()).getCode());
+    assertTrue(gateway.requests.contains("GET /api/auth/invite/" + id));
+  }
+
+  @Test
   void anUpdateTheServerDoesNotTakeIsNotCarriedIntoTheNextOne() throws Exception {
     VaultController vault = login();
 
@@ -124,6 +148,17 @@ class VaultFailedUpdateTest {
     // Announced once: a refresh asked for meanwhile finds nothing newer here, and the update there.
     assertFalse(await(here.timeToFetchUpdate()));
     assertTrue(await(elsewhere.timeToFetchUpdate()));
+  }
+
+  @Test
+  void aRefreshTheGatewayDidNotAnswerIsOneTheWatchAsksAgain() throws Exception {
+    VaultController vault = login();
+    gateway.nextManifestGetStatus = 503; // the gateway's "Manifest read failed", as a proxy's 502 or 504
+
+    ExecutionException failed = assertThrows(ExecutionException.class, () -> await(vault.timeToFetchUpdate()));
+    assertEquals("HTTP_503", ((CodedException) failed.getCause()).getCode());
+    assertTrue(Tasker.isTransient(failed.getCause()), "the watch would drop it until the socket reopens");
+    assertFalse(await(vault.timeToFetchUpdate()));
   }
 
   @Test
@@ -692,6 +727,8 @@ class VaultFailedUpdateTest {
     Account account = await(client.loginAccount(ACCOUNT, deviceSeed, false));
     AtomicReference<CodedException> rejected = new AtomicReference<>();
     account.onAuthRejected(rejected::set);
+    AtomicInteger refreshed = new AtomicInteger();
+    account.onTokenRefreshed(refreshed::incrementAndGet);
 
     KVContent notes = await(account.createNewCollection("notes", Consts.COLLECTION_TYPE_KV));
     CollectionController col = account.listCollections().get(0);
@@ -709,7 +746,9 @@ class VaultFailedUpdateTest {
 
     // Once clock skew clears, refreshToken() mints a fresh token and flushes the failed collection.
     gateway.reauthStatus = 0;
+    assertEquals(0, refreshed.get());
     assertTrue(await(account.refreshToken()));
+    assertEquals(1, refreshed.get(), "the app was not told of the new token");
     long deadline = System.currentTimeMillis() + 5_000;
     while ((notes.hasPending() || col.hasFailedSave()) && System.currentTimeMillis() < deadline) Thread.sleep(10);
     assertFalse(notes.hasPending(), "the failed edit was not flushed after token refresh");

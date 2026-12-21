@@ -6,7 +6,6 @@ import com.unimo.sdk.crypto.CryptoUtils;
 import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -72,6 +71,13 @@ public final class CollectionController {
   private final Object lock = new Object();
   private String colName;
   private Map<String, Object> meta;
+  /** {@link CryptoUtils#hashName} of the save held as {@code meta}'s version, null until one is: only this tells it
+   *  from another save the gateway hands out under the same number. */
+  private String heldHash;
+  /** Under the content's lock: whether an upload is on its way, and the content of a later version a pull merged
+   *  meanwhile, under that upload's edits (see {@link #save(int)}). */
+  private boolean uploading;
+  private byte[] pulledWhileUploading;
   /** Set once, by {@link #createNew}, the first load or {@link #serialize}; never replaced, so everyone holds the same one. */
   private KVContent content;
   private Tasker tasker;
@@ -186,18 +192,16 @@ public final class CollectionController {
    * {@code seen}, the version this device holds. A save carries in its meta the version it was built on, and
    * the server's compare-and-swap makes that the head it replaced: served under a later version, a save
    * built on one before {@code seen} is an old save the gateway hands out as new. {@code seen} 0: nothing to
-   * compare, what is handed out is taken.
+   * compare, what is handed out is taken. Under {@code seen} itself the hash tells the save held from another
+   * ({@link #pullAndMerge}, {@link #saved}).
+   * shortcut: under a later version, a save built on {@code seen} that lost the compare-and-swap passes too;
+   * only saves signed and chained to the one before could refuse it.
    */
   private Map<String, Object> metaOf(byte[] metaBytes, int version, int seen) {
     Map<String, Object> m = Json.parseObject(Helpers.fromUtf8(metaBytes));
     Object builtOn = m.get("version");
     if (seen > 0 && version > seen && !(builtOn instanceof Number && ((Number) builtOn).longValue() >= seen)) {
-      CodedException rollback =
-          new CodedException(
-              "Collection " + colId + ": the gateway serves version " + version + ", built on " + builtOn
-                  + ", to a device that holds version " + seen,
-              "COLLECTION_ROLLBACK");
-      throw vault == null ? rollback : vault.untrusted(rollback);
+      throw rollback("the gateway serves version " + version + ", built on " + builtOn + ", to a device that holds version " + seen);
     }
     m.put("version", (long) version);
     return m;
@@ -242,9 +246,11 @@ public final class CollectionController {
               byte[][] parts = parsePayload(dl.data);
               Map<String, Object> loaded = metaOf(parts[0], dl.version, 0);
               KVContent kv = KVContent.deserialize(parts[1]);
+              String hash = CryptoUtils.hashName(dl.data);
               KVContent existing;
               synchronized (lock) {
                 meta = loaded;
+                heldHash = hash;
                 if (content == null) content = kv;
                 existing = content;
               }
@@ -280,7 +286,7 @@ public final class CollectionController {
               synchronized (lock) {
                 failedSaves = err == null ? 0 : failedSaves + 1;
                 kv = content;
-                retry = err != null && !disposed && contentSub != null && isTransient(err);
+                retry = err != null && !disposed && contentSub != null && Tasker.isTransient(err);
               }
               if (retry && kv != null && kv.hasPending()) scheduleSave();
               over.complete(null);
@@ -294,17 +300,20 @@ public final class CollectionController {
       kv = content;
     }
     Object sent;
+    byte[] blob;
+    int expected;
     CompletableFuture<Tasker.UploadResult> upload;
     // One step against a pull: a blob serialized before a merge but pinned to the version after
     // it would overwrite what the merge brought.
     synchronized (kv) {
       if (!kv.hasPending()) return CompletableFuture.completedFuture(null);
       sent = kv.beginSave();
-      byte[] blob = serialize();
-      int expected = getVersion();
+      blob = serialize();
+      expected = getVersion();
       synchronized (lock) { // started under the lock dispose() takes: once dispose() has returned, no upload begins
         if (disposed) return failed(disposed("Collection disposed with unsaved edits"));
         upload = remote.upload(blob, expected);
+        uploading = true;
       }
     }
     return upload
@@ -314,16 +323,24 @@ public final class CollectionController {
               Throwable err = (Throwable) ra[1];
               if (err == null) {
                 int stored = ((Tasker.UploadResult) ra[0]).version;
-                boolean overtaken;
-                // A pull that ran meanwhile merged a later version with these edits still pending,
-                // laying them over what that version holds. Step back to what was stored and pull
-                // again, now without them, so the later version wins where it changed the same keys.
+                String hash = CryptoUtils.hashName(blob); // before the lock: every read of the content waits on it
                 synchronized (kv) {
-                  overtaken = getVersion() > stored;
-                  setVersion(stored);
+                  byte[] pulled = pulledWhileUploading;
+                  uploading = false;
+                  pulledWhileUploading = null;
+                  boolean overtaken = saved(expected, stored, hash); // refused, the edits stay pending
                   kv.clearPending(sent);
+                  // A pull that ran meanwhile merged a later version with these edits still pending, laying them
+                  // over what that version holds. Merged again without them, the later version wins where it
+                  // changed the same keys. From what that pull merged: a download now could fail or find a replica
+                  // behind, and the next save would upload these edits over that version.
+                  if (overtaken) kv.merge(KVContent.deserialize(pulled));
                 }
-                return overtaken ? pullAndMerge().thenApply(merged -> (Void) null) : CompletableFuture.<Void>completedFuture(null);
+                return CompletableFuture.<Void>completedFuture(null);
+              }
+              synchronized (kv) {
+                uploading = false;
+                pulledWhileUploading = null;
               }
               Throwable cause = unwrap(err);
               if (!isCasError(cause)) return failed(cause);
@@ -358,18 +375,29 @@ public final class CollectionController {
         .download()
         .thenApply(
             dl -> {
+              String hash = CryptoUtils.hashName(dl.data);
               boolean newer;
               synchronized (kv) { // the version and the data move together: see save()
+                String heldNow;
                 synchronized (lock) {
                   if (disposed) return false; // disposed while this was on its way: nothing is merged any more
+                  heldNow = heldHash;
                 }
-                newer = dl.version > getVersion();
+                int held = getVersion();
+                newer = dl.version > held;
+                // An older head is a stale replica's; one under the held version must be the save held, though a
+                // refused save (another device was first) sent us here.
+                if (dl.version == held && held > 0 && heldNow != null && !heldNow.equals(hash)) {
+                  throw rollback("the gateway serves another save under version " + held + ", the one this device holds");
+                }
                 if (newer) {
                   byte[][] parts = parsePayload(dl.data);
-                  Map<String, Object> pulled = metaOf(parts[0], dl.version, getVersion());
+                  Map<String, Object> pulled = metaOf(parts[0], dl.version, held);
                   synchronized (lock) {
                     meta = pulled;
+                    heldHash = hash;
                   }
+                  if (uploading) pulledWhileUploading = parts[1];
                   kv.merge(KVContent.deserialize(parts[1]));
                 }
               }
@@ -481,10 +509,28 @@ public final class CollectionController {
     }
   }
 
-  private void setVersion(int version) {
+  /** Hold the version the gateway gave a save pinned to {@code pinned}, whose bytes hash to {@code hash}; true when a
+   *  pull already brought a later one, which stays held. One not above the pin would let an older save through as
+   *  the one held, and a step back below what a pull merged would let the next pull pass an older one off as newer.
+   *  A pull that brought this very version before the gateway answered must have brought this save. */
+  private boolean saved(int pinned, int version, String hash) {
+    if (version <= pinned) throw rollback("the gateway took a save on version " + pinned + " as version " + version);
     synchronized (lock) {
+      int held = getVersion();
+      if (held > version) return true;
+      if (held == version && heldHash != null && !heldHash.equals(hash)) {
+        throw rollback("the gateway took a save as version " + version + " and serves another under it");
+      }
       if (meta != null) meta.put("version", (long) version);
+      heldHash = hash;
+      return false;
     }
+  }
+
+  /** What the gateway is caught at when it hands out a save no member wrote: the app hears of it too. */
+  private CodedException rollback(String message) {
+    CodedException e = new CodedException("Collection " + colId + ": " + message, "COLLECTION_ROLLBACK");
+    return vault == null ? e : vault.untrusted(e);
   }
 
   /** True when the most recent save failed and no later save has succeeded yet. */
@@ -507,8 +553,10 @@ public final class CollectionController {
     }
   }
 
-  public void setInitialVersion(int version) {
-    setVersion(version);
+  /** Bind the version the gateway gave {@link VaultController#createCollection}'s first upload, of {@code sent}:
+   *  without it the next save would pin version 0, meet a 412 and pull for nothing. */
+  void setInitialVersion(int version, byte[] sent) {
+    saved(0, version, CryptoUtils.hashName(sent));
   }
 
   void attachTasker(Tasker tasker, boolean autoSync) {
@@ -556,14 +604,6 @@ public final class CollectionController {
     Throwable t = err;
     while (t instanceof CompletionException && t.getCause() != null) t = t.getCause();
     return t;
-  }
-
-  private static boolean isTransient(Throwable err) {
-    Throwable t = unwrap(err);
-    if (t instanceof IOException) return true;
-    if (!(t instanceof CodedException)) return false;
-    String code = ((CodedException) t).getCode();
-    return "REAUTH_TRANSIENT".equals(code) || (code != null && code.matches("HTTP_5\\d\\d"));
   }
 
   private static boolean isCasError(Throwable err) {

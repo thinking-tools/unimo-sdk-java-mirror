@@ -105,6 +105,7 @@ public final class LLM {
               if (o.onDelta != null) o.onDelta.accept((String) delta);
             })
             .timeoutMs(o.timeoutMs)
+            .waitForOpen()
             .cancelWith("llm:cancel")
             .send();
     final CompletableFuture<Turn> turn = end.thenApply(m -> parseTurn(m, text.toString()));

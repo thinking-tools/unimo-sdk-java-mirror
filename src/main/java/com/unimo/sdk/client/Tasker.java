@@ -6,6 +6,7 @@ import com.unimo.sdk.crypto.CryptoUtils;
 import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -14,10 +15,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -49,9 +54,20 @@ public final class Tasker {
   private static final long MAX_BUSY_WAIT_MS = 5_000;
   private static final long MAX_RATE_LIMIT_WAIT_MS = 60_000;
   private static final String OCTET = "application/octet-stream";
-  /** What {@link CryptoUtils#hashName} makes: the only id a head may name for a chunk, and so the only one that
-   *  goes into a URL. Any member can seal a head, and {@code ../} in one would send this device's token elsewhere. */
-  private static final Pattern CHUNK_ID = Pattern.compile("[0-9a-f]{64}");
+  /** What {@link CryptoUtils#hashName} and a collection's id make, and the gateway takes: the only file, collection or
+   *  chunk id that goes into a URL. Any member can write a drive node's id (a file's id) or seal a head naming chunks,
+   *  and {@code ../} in one would send this device's token elsewhere. */
+  private static final Pattern HEX_ID = Pattern.compile("[0-9a-f]{64}");
+  /** A watch refresh the gateway did not answer is asked again after this, doubling up to {@link #WATCH_RETRY_MAX_MS}. */
+  private static final long WATCH_RETRY_BASE_MS = 2_000;
+  private static final long WATCH_RETRY_MAX_MS = 60_000;
+  private static final ScheduledExecutorService RETRIES =
+      Executors.newSingleThreadScheduledExecutor(
+          r -> {
+            Thread t = new Thread(r, "unimo-tasker-retry");
+            t.setDaemon(true);
+            return t;
+          });
   private static final ExecutorService POOL =
       Executors.newCachedThreadPool(
           r -> {
@@ -64,6 +80,8 @@ public final class Tasker {
   private final Connection connection; // null = no live watch (keepAlive=false)
   private final Map<String, VaultWatch> watches = new ConcurrentHashMap<>();
   private final Set<Consumer<String>> remoteChangeListeners = ConcurrentHashMap.newKeySet();
+  /** The retry each watch waits on, one at most: dropped with the watch. */
+  private final Map<Watch, ScheduledFuture<?>> retries = new ConcurrentHashMap<>();
   /** Run each time the gateway refuses an upload for the plan's space: the meter has moved. Wired by {@link Account}. */
   volatile Runnable onStorageFull = () -> {};
 
@@ -223,12 +241,25 @@ public final class Tasker {
   public void watchCollection(VaultController v, String colId, Watch watch) {
     if (connection == null) return;
     hookVault(v);
-    watches.get(v.getId()).files.put(colId, watch);
+    Watch was = watches.get(v.getId()).files.put(colId, watch);
+    if (was != watch) forget(was);
   }
 
   public void unwatchCollection(String vaultId, String colId) {
     VaultWatch w = watches.get(vaultId);
-    if (w != null) w.files.remove(colId);
+    if (w != null) forget(w.files.remove(colId));
+  }
+
+  /** A watch nothing routes to any more: its retry goes with it. */
+  private void forget(Watch watch) {
+    if (watch == null) return;
+    ScheduledFuture<?> retry = retries.remove(watch);
+    if (retry != null) retry.cancel(false);
+  }
+
+  private boolean isWatched(Watch watch) {
+    for (VaultWatch w : watches.values()) if (w.manifest == watch || w.files.containsValue(watch)) return true;
+    return false;
   }
 
   /** Run {@code listener} (on an SDK thread) whenever a watch merged newer remote state: with the
@@ -269,6 +300,10 @@ public final class Tasker {
   }
 
   private void run(Watch watch, Integer known, String fileId) {
+    run(watch, known, fileId, 0);
+  }
+
+  private void run(Watch watch, Integer known, String fileId, int attempt) {
     CompletableFuture<Boolean> refresh;
     try {
       refresh = watch.refresh(known);
@@ -278,12 +313,40 @@ public final class Tasker {
     }
     refresh.whenComplete(
         (changed, err) -> {
-          if (err != null) {
+          if (err == null) {
+            if (Boolean.TRUE.equals(changed)) announce(fileId);
+            return;
+          }
+          if (!isTransient(err)) {
             System.err.println("[Tasker] watch refresh failed: " + err);
             return;
           }
-          if (Boolean.TRUE.equals(changed)) announce(fileId);
+          // No frame repeats what this refresh missed. A socket that closed meanwhile catches up when it reopens.
+          System.err.println("[Tasker] watch refresh failed, trying again: " + err);
+          long delay = Math.min(WATCH_RETRY_BASE_MS << Math.min(attempt, 5), WATCH_RETRY_MAX_MS);
+          ScheduledFuture<?> was =
+              retries.put(
+                  watch,
+                  RETRIES.schedule(
+                      () -> {
+                        if (!isWatched(watch)) retries.remove(watch); // unwatched while it waited
+                        else if (connection.isOpen()) run(watch, known, fileId, attempt + 1);
+                      },
+                      delay,
+                      TimeUnit.MILLISECONDS));
+          if (was != null) was.cancel(false); // one wait per watch, however many refreshes failed
         });
+  }
+
+  /** Whether a failure passes by itself: the gateway did not answer, answered 5xx, or could not renew the token
+   *  just now. */
+  static boolean isTransient(Throwable err) {
+    Throwable t = err;
+    while (t instanceof CompletionException && t.getCause() != null) t = t.getCause();
+    if (t instanceof IOException) return true;
+    if (!(t instanceof CodedException)) return false;
+    String code = ((CodedException) t).getCode();
+    return "REAUTH_TRANSIENT".equals(code) || (code != null && code.matches("HTTP_5\\d\\d"));
   }
 
   /** Tell the {@link #onRemoteChange} listeners that newer remote state was merged. */
@@ -298,9 +361,11 @@ public final class Tasker {
   }
 
   /** Soft-delete {@code fileId}: every version moves to trash and stays restorable until
-   *  {@link DeleteResult#expiresAt}. 404 → {@code NOT_FOUND}; 409 (already trashed) → {@code TRASHED}. */
+   *  {@link DeleteResult#expiresAt}. 404 → {@code NOT_FOUND}; 409 (already trashed) → {@code TRASHED}; an id
+   *  that is not 64 hex fails unsent ({@code INVALID_FILE_ID}). */
   public CompletableFuture<DeleteResult> delete(VaultController v, String fileId) {
-    return authedSend(v, "DELETE", fileUrl(v, fileId), null, Collections.emptyMap())
+    return CompletableFuture.completedFuture(fileId) // a refused id fails the future, as in download and upload
+        .thenCompose(id -> authedSend(v, "DELETE", fileUrl(v, id), null, Collections.emptyMap()))
         .thenApply(
             r -> {
               if (r.status == 404) throw new CodedException("Not found", "NOT_FOUND");
@@ -455,7 +520,7 @@ public final class Tasker {
     List<String> chunkIds = (List<String>) listed;
     for (int i = 0; i < chunkIds.size(); i++) {
       Object id = ((List<?>) listed).get(i);
-      if (!(id instanceof String) || !CHUNK_ID.matcher((String) id).matches()) {
+      if (!(id instanceof String) || !HEX_ID.matcher((String) id).matches()) {
         throw new CodedException("The head names no chunk " + i, "HEAD_FORMAT");
       }
     }
@@ -679,6 +744,7 @@ public final class Tasker {
   }
 
   private String fileUrl(VaultController v, String fileId) {
+    if (fileId == null || !HEX_ID.matcher(fileId).matches()) throw new CodedException("Not a file id", "INVALID_FILE_ID");
     return endpoint + "/api/storage/" + v.getId() + "/" + fileId;
   }
 

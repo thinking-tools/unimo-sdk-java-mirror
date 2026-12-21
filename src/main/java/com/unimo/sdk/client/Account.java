@@ -28,6 +28,7 @@ public final class Account {
   private final Search search; // null when keepAlive=false
   private final LLM llm; // null when keepAlive=false
   private volatile Runnable onRevokedCallback;
+  private volatile Runnable onTokenRefreshedCallback;
 
   public Account(String serviceUrl, VaultController vault, boolean keepAlive) {
     this.serviceUrl = serviceUrl;
@@ -61,6 +62,8 @@ public final class Account {
         () -> {
           if (this.connection != null) this.connection.noteTokenRefreshed();
           flushFailedCollections();
+          Runnable cb = onTokenRefreshedCallback;
+          if (cb != null && !destroyed) cb.run(); // a reauth that answers after destroy() is nobody's
         };
     if (this.connection != null) this.connection.start();
   }
@@ -70,6 +73,12 @@ public final class Account {
    *  first. The host should drop the session and wipe the account's local data. */
   public void onRevoked(Runnable callback) {
     this.onRevokedCallback = callback;
+  }
+
+  /** Called, from an SDK thread, each time the gateway issues this session a new token: what the app
+   *  sends with {@code vault().getAuthToken()} must take the new one from then on. */
+  public void onTokenRefreshed(Runnable callback) {
+    this.onTokenRefreshedCallback = callback;
   }
 
   /** Called, from an SDK thread, when a reauth is definitively refused (401/403/404/426, or 2xx
@@ -197,6 +206,7 @@ public final class Account {
   }
 
   // ── storage ──
+  /** {@code fileId}: 64 lowercase hex, the only ids the gateway takes; another fails unsent ({@code INVALID_FILE_ID}). */
   public CompletableFuture<Tasker.UploadResult> upload(String fileId, byte[] data, byte[] encKey, Integer expectedVersion) {
     return tasker.upload(vault, fileId, data, encKey, expectedVersion);
   }
@@ -284,7 +294,8 @@ public final class Account {
    * never uploads, and a later one fails as {@code DISPOSED}), and this account gives out no more.
    * Its vault ends with it: a request of that vault still on its way fails at once, as on a lost
    * connection, so nobody waiting for one waits out its timeout, and one made later fails the same
-   * way, unsent. Log in again for a vault that works. Flush what must be kept before calling this.
+   * way, unsent. The gateway is told to forget the session's token. Log in again for a vault that
+   * works. Flush what must be kept before calling this.
    */
   public void destroy() {
     destroyed = true;
@@ -292,5 +303,24 @@ public final class Account {
     vault.disposeCollections();
     ApiClient.cancelCalls(vault);
     vault.wipeSealKey();
+    logout(); // last: whatever it meets, the rest is done
+  }
+
+  /** Best effort: a token the gateway was not told to forget lapses by itself within two hours. Not
+   *  the vault's call (owner null), so {@link ApiClient#cancelCalls} leaves it to finish. */
+  private void logout() {
+    String token = vault.getAuthToken();
+    if (token == null) return; // an offline session has none
+    String url = serviceUrl.replaceAll("/+$", "") + "/api/auth/logout";
+    try {
+      ApiClient.authRequest("POST", url, token, null, vault.authedHeaders(), null)
+          .whenComplete(
+              (r, e) -> {
+                if (e != null) System.err.println("[Account] logout failed: " + e);
+                else if (r.status != 200) System.err.println("[Account] logout refused: HTTP " + r.status);
+              });
+    } catch (RuntimeException e) { // a token no header can carry (the gateway issued it): nothing was sent
+      System.err.println("[Account] logout failed: " + e);
+    }
   }
 }

@@ -8,7 +8,11 @@ import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.shared.Json;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 /** The request frame matches what the TS SDK sends (llm.test.ts) and llm:end parses; an empty turn never hits the wire. */
@@ -44,5 +48,18 @@ class LLMTest {
     LLM llm = new LLM(new Connection("http://localhost", null, null, () -> null, null));
     CodedException e = assertThrows(CodedException.class, () -> llm.complete(Collections.emptyList()));
     assertEquals("EMPTY_MESSAGES", e.getCode());
+  }
+
+  @Test
+  void aTurnAskedForWhileTheSocketOpensIsSentOnceItIs() throws Exception {
+    List<ConnectionRecoveryTest.FakeSocket> sockets = new CopyOnWriteArrayList<>();
+    Connection c = ConnectionRecoveryTest.fakeConnection(sockets); // connecting
+    CompletableFuture<LLM.Turn> turn = new LLM(c).complete(Collections.singletonList(new LLM.Message("user", "hi")));
+    sockets.get(0).open();
+    Object id = Json.parseObject(sockets.get(0).sent.get(0)).get("id");
+    sockets.get(0).message(Json.canonical(Json.obj("type", "llm:delta", "id", id, "delta", "hello")));
+    sockets.get(0).message(Json.canonical(Json.obj("type", "llm:end", "id", id, "finishReason", "stop")));
+    assertEquals("hello", turn.get(1, TimeUnit.SECONDS).text);
+    c.stop();
   }
 }

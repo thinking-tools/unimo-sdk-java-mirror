@@ -92,6 +92,20 @@ class TaskerDownloadTest {
     }
   }
 
+  @Test
+  void sendsNothingForAFileIdThatIsNotOne() {
+    // Any member can write a drive node's id (a file's): "../.." in one would aim this device's token elsewhere.
+    Tasker tasker = new Tasker(gateway.url());
+    for (String id : new String[] {"../../auth/logout", FILE + "/../x", FILE.toUpperCase(Locale.ROOT), "", null}) {
+      int before = gateway.requests.size();
+      Throwable failure = assertThrows(ExecutionException.class, () -> await(tasker.download(vault, id, key))).getCause();
+      assertEquals("INVALID_FILE_ID", ((CodedException) failure).getCode(), id);
+      failure = assertThrows(ExecutionException.class, () -> await(tasker.delete(vault, id))).getCause();
+      assertEquals("INVALID_FILE_ID", ((CodedException) failure).getCode(), id);
+      assertEquals(before, gateway.requests.size(), id);
+    }
+  }
+
   /** Answers the file with {@code body} as a file of {@code count} chunks, and chunk i of the head with {@code answers[i]}. */
   private void serve(byte[] body, int count, byte[]... answers) {
     String file = "/api/storage/" + vault.getId() + "/" + FILE;

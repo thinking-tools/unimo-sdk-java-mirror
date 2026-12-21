@@ -24,7 +24,8 @@ public final class Billing {
     this.vault = vault;
   }
 
-  /** Public plan catalog: per plan {@code id}, {@code name}, {@code interval}, {@code intervalCount}
+  /** Public plan catalog: per plan {@code id}, {@code name}, {@code interval}, {@code intervalCount},
+   *  {@code limits} (what the plan gives, as the gateway enforces it; absent from an older gateway)
    *  and, while the gateway can reach Stripe, {@code amount} (minor units) and {@code currency}. */
   @SuppressWarnings("unchecked")
   public CompletableFuture<List<Object>> listPlans() {
