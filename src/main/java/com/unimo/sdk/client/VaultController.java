@@ -683,24 +683,37 @@ public final class VaultController {
     }
 
     List<Object> rewrappedSlots = new ArrayList<>();
+    Map<Object, Object> roles = new HashMap<>();
     for (Object so : newSlots) {
       @SuppressWarnings("unchecked")
       Map<String, Object> slot = new HashMap<>((Map<String, Object>) so); // a copy: the held slot stays as it is
       Map<String, Object> detail = Validators.getMemberFromMemberSlots(newDetails, slot.get("memberId"));
       if (detail == null) throw new CodedException("Missing detail for " + slot.get("memberId"), "MISSING_DETAIL");
       CryptoPQ.Encapsulated enc = CryptoPQ.encapsulate(Helpers.fromBase64((String) detail.get("memberKemPubkey")));
-      String role = (String) detail.get("memberRole"); // the slot's own role is public, a server could change it
+      // The slot's role is public, so any other role comes from the list; but any manager writes the list
+      // unchecked, while the gateway lets only an OWNER make or unmake an OWNER in a slot: OWNER is the slot's.
+      Object held = slot.get("memberRole");
+      String listed = (String) detail.get("memberRole");
+      String role = Consts.ROLE_OWNER.equals(held) || Consts.ROLE_OWNER.equals(listed) ? (String) held : listed;
       byte[] roleKey = CryptoUtils.deriveKeyForRole(role, newVaultKey);
       byte[] wrapped = AEAD.encrypt(enc.sharedSecret, roleKey);
       if (roleKey != newVaultKey) Arrays.fill(roleKey, (byte) 0); // never zero the shared master-key reference
       Arrays.fill(enc.sharedSecret, (byte) 0);
+      roles.put(slot.get("memberId"), role);
       slot.put("memberRole", role);
       slot.put("memberKemCiphertext", Helpers.base64(enc.cipherText));
       slot.put("memberVaultKeyWrapped", Helpers.base64(wrapped));
       slot.put("updatedAt", System.currentTimeMillis());
       rewrappedSlots.add(slot);
     }
-    String managerOnlyMemberList = Members.encryptMemberList(newDetails, newManagerKey);
+    // The list says what the slots say, or it shows a role the keys do not have.
+    List<Map<String, Object>> memberList = new ArrayList<>();
+    for (Map<String, Object> d : newDetails) {
+      Map<String, Object> detail = new HashMap<>(d); // a copy: the held list stays as it is
+      detail.put("memberRole", roles.getOrDefault(d.get("memberId"), d.get("memberRole")));
+      memberList.add(detail);
+    }
+    String managerOnlyMemberList = Members.encryptMemberList(memberList, newManagerKey);
     // Each collection gets a new key with the vault's, so what is written from now on is under keys a removed
     // device never had; the earlier ones stay for what is not saved again yet (it is rewritten whole when it is).
     List<Object> minimal = new ArrayList<>();
@@ -723,7 +736,7 @@ public final class VaultController {
     this.aeadVaultKey = newVaultKey;
     this.managersKey = newManagerKey;
     this.collectionsKey = newCollectionsKey;
-    this.memberList = newDetails;
+    this.memberList = memberList;
   }
 
   /** Add a member by its KEM+DSA public keys (rotates keys, re-wraps for all, PUTs the manifest).

@@ -145,6 +145,8 @@ public final class Validators {
    * {@code trusted} or on a later version. The signer's key is taken from {@code trusted}. The versions in
    * between need no look: a trusted manager signed the whole state. Both versions must rise: the signed one
    * stops an older manifest coming back, the server's number keeps the chain going forward.
+   * shortcut: no rank check, so an ADMIN's change to the OWNER passes here (the gateway's {@code _outranking}
+   * refuses it); add one if a device must hold against a gateway that does not.
    */
   @SuppressWarnings("unchecked")
   public static boolean follows(Map<String, Object> trusted, int trustedVersion, Map<String, Object> next, int nextVersion) {

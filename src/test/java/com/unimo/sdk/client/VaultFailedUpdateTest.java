@@ -18,6 +18,7 @@ import com.unimo.sdk.crypto.CryptoUtils;
 import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
+import com.unimo.sdk.shared.Validators;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -241,6 +242,52 @@ class VaultFailedUpdateTest {
     assertEquals(Consts.ROLE_MEMBER, slotOf(gateway.committed(), phone).get("memberRole"));
     byte[] root = keyOf(gateway.committed(), laptop);
     assertTrue(Arrays.equals(CryptoUtils.hkdf384(root, Consts.CUSTOM_COLLECTION_LIST_STRING, 32), keyOf(gateway.committed(), phone)));
+  }
+
+  @Test
+  void aRoleAnAdminWritesIntoTheMemberListDoesNotMakeOrUnmakeAnOwnerAtTheNextRotation() throws Exception {
+    VaultController vault = login();
+    MemberInfoBasics laptop = Members.buildMember(deviceSeed);
+    MemberInfoBasics owner = Members.buildMember(recoverySeed);
+    MemberInfoBasics intruder = Members.buildMember(seed());
+    await(vault.addMemberByPublicKeys(
+        Helpers.base64(intruder.kemKeys.publicKey), Helpers.base64(intruder.dsaKeys.publicKey), "invited", Consts.ROLE_ADMIN, null));
+
+    // The intruder lists itself as OWNER and the recovery member as MEMBER in the encrypted list only: the
+    // gateway, which lets only an OWNER make or unmake an OWNER, sees no slot change.
+    Map<String, Object> forged = Json.parseObject(Json.canonical(gateway.committed()));
+    Map<String, Object> payload = StandInGateway.payload(forged);
+    payload.put("prevVersion", gateway.manifests.size());
+    byte[] managersKey = Members.getManagerKey(keyOf(forged, laptop));
+    List<Map<String, Object>> list = Members.decryptMemberList((String) payload.get("managerOnlyMemberList"), managersKey);
+    for (Map<String, Object> detail : list) {
+      if (intruder.memberId.equals(detail.get("memberId"))) detail.put("memberRole", Consts.ROLE_OWNER);
+      if (owner.memberId.equals(detail.get("memberId"))) detail.put("memberRole", Consts.ROLE_MEMBER);
+    }
+    payload.put("managerOnlyMemberList", Members.encryptMemberList(list, managersKey));
+    forged.put("signerId", intruder.memberId);
+    forged.put("signature", Helpers.base64(CryptoPQ.sign(intruder.dsaKeys.secretKey, Helpers.utf8(Json.canonical(payload)))));
+    gateway.manifests.add(forged);
+
+    // A recovery: the recovery member's session adds a device, which rotates the vault key.
+    VaultController recovery = await(client.login(ACCOUNT, recoverySeed));
+    await(addMember(recovery, "tablet"));
+
+    assertEquals(
+        List.of(Consts.ROLE_ADMIN, Consts.ROLE_OWNER),
+        List.of(slotOf(gateway.committed(), intruder).get("memberRole"), slotOf(gateway.committed(), owner).get("memberRole")));
+    // The list, which an app's member rows show, says so too: as held, and as committed.
+    for (List<Map<String, Object>> listed : List.of(
+        recovery.getMemberList(),
+        Members.decryptMemberList(
+            (String) StandInGateway.payload(gateway.committed()).get("managerOnlyMemberList"),
+            Members.getManagerKey(keyOf(gateway.committed(), owner))))) {
+      assertEquals(
+          List.of(Consts.ROLE_ADMIN, Consts.ROLE_OWNER),
+          List.of(
+              Validators.getMemberFromMemberSlots(listed, intruder.memberId).get("memberRole"),
+              Validators.getMemberFromMemberSlots(listed, owner.memberId).get("memberRole")));
+    }
   }
 
   @Test
