@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.unimo.sdk.Client;
-import com.unimo.sdk.client.collections.CollectionController;
 import com.unimo.sdk.client.collections.KVContent;
 import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.crypto.CryptoUtils;

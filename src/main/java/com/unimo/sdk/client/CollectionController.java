@@ -1,8 +1,6 @@
-package com.unimo.sdk.client.collections;
+package com.unimo.sdk.client;
 
-import com.unimo.sdk.client.ReactiveValue;
-import com.unimo.sdk.client.Tasker;
-import com.unimo.sdk.client.VaultController;
+import com.unimo.sdk.client.collections.KVContent;
 import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.crypto.CryptoUtils;
 import com.unimo.sdk.shared.Consts;
@@ -26,6 +24,9 @@ import java.util.concurrent.TimeUnit;
  * on-disk blob is {@code [LE-uint32 metaLen][meta JSON][content bytes]}, AEAD-encrypted with the
  * collection's own key and stored at {@code fileId = colId} via {@link Tasker}. The KV and VFS
  * types are implemented (matching the TS, where LIST/CRDTLIST are stubs).
+ *
+ * <p>What reads or replaces its keys, or hands them to a {@link Tasker}, is package-private: an app holds these
+ * (via {@link VaultController#listCollections}), and only the vault may.
  *
  * <p>Threads (Java only; the TS original has one): the app's thread, the save timer and the network
  * threads all come here. Two locks keep them apart, always taken in the same order:
@@ -106,7 +107,7 @@ public final class CollectionController {
         }
       };
 
-  public CollectionController(String colId, String colType, String colName, byte[] colEncKey, VaultController vault, Map<String, Object> meta) {
+  CollectionController(String colId, String colType, String colName, byte[] colEncKey, VaultController vault, Map<String, Object> meta) {
     this.colId = colId;
     this.colType = colType;
     this.colName = colName;
@@ -116,16 +117,16 @@ public final class CollectionController {
   }
 
   /** Every key this collection has had, newest first. */
-  public List<byte[]> keys() {
+  List<byte[]> keys() {
     return keys;
   }
 
   /** The keys the manifest lists this collection with: a key rotation gives it a new one. */
-  public void adoptKeys(List<byte[]> listed) {
+  void adoptKeys(List<byte[]> listed) {
     this.keys = Collections.unmodifiableList(new ArrayList<>(listed));
   }
 
-  public static CollectionController createNew(String name, String type, VaultController vault, String memberId) {
+  static CollectionController createNew(String name, String type, VaultController vault, String memberId) {
     String id = Helpers.hex(CryptoUtils.generateRandomBytes(32));
     CollectionController c =
         new CollectionController(id, type, name, CryptoUtils.generateRandomBytes(32), vault, defaultMeta(memberId));
@@ -209,7 +210,7 @@ public final class CollectionController {
    * server holding a newer version — so reloading an unchanged collection costs one header
    * round-trip, not a download.
    */
-  public CompletableFuture<KVContent> load(Tasker tasker, boolean autoSync) {
+  CompletableFuture<KVContent> load(Tasker tasker, boolean autoSync) {
     CompletableFuture<KVContent> first;
     synchronized (lock) {
       if (disposed) return failed(disposed("Collection disposed"));
@@ -469,7 +470,7 @@ public final class CollectionController {
     return colType;
   }
 
-  public byte[] getEncKey() {
+  byte[] getEncKey() {
     return keys.get(0);
   }
 
@@ -510,14 +511,14 @@ public final class CollectionController {
     setVersion(version);
   }
 
-  public void attachTasker(Tasker tasker, boolean autoSync) {
+  void attachTasker(Tasker tasker, boolean autoSync) {
     synchronized (lock) {
       this.tasker = tasker;
     }
     if (autoSync) enableAutoSync();
   }
 
-  public void setName(String newName, String memberId) {
+  void setName(String newName, String memberId) {
     synchronized (lock) {
       this.colName = newName;
       if (meta != null) {
@@ -528,19 +529,19 @@ public final class CollectionController {
   }
 
   /** The name the manifest lists this collection under: another device renamed it, or a rename here was not taken. */
-  public void adoptName(String listedName) {
+  void adoptName(String listedName) {
     synchronized (lock) {
       this.colName = listedName;
     }
   }
 
   /** Minimal descriptor stored (encrypted) in the manifest's collections list. */
-  public Map<String, Object> minimalMap() {
+  Map<String, Object> minimalMap() {
     return minimalMap(keys);
   }
 
   /** The descriptor with {@code keys} (newest first) in place of this collection's own. */
-  public Map<String, Object> minimalMap(List<byte[]> keys) {
+  Map<String, Object> minimalMap(List<byte[]> keys) {
     Map<String, Object> minimal =
         Json.obj("colId", colId, "colType", colType, "colName", getName(), "colEncKey", Helpers.base64(keys.get(0)));
     if (keys.size() > 1) {

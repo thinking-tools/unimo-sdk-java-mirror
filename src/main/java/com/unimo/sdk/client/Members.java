@@ -6,6 +6,7 @@ import com.unimo.sdk.crypto.CryptoUtils;
 import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -21,16 +22,14 @@ import java.util.Map;
 public final class Members {
   private Members() {}
 
-  /** Deterministic identity derived from a 32-byte device/account seed. */
+  /** Deterministic identity derived from a 32-byte device/account seed: the keys, and no copy of the seed. */
   public static final class MemberInfoBasics {
     public final String memberId;
-    public final byte[] memberSeed;
     public final CryptoPQ.DsaKeyPair dsaKeys;
     public final CryptoPQ.KemKeyPair kemKeys;
 
-    MemberInfoBasics(String memberId, byte[] memberSeed, CryptoPQ.DsaKeyPair dsaKeys, CryptoPQ.KemKeyPair kemKeys) {
+    MemberInfoBasics(String memberId, CryptoPQ.DsaKeyPair dsaKeys, CryptoPQ.KemKeyPair kemKeys) {
       this.memberId = memberId;
-      this.memberSeed = memberSeed;
       this.dsaKeys = dsaKeys;
       this.kemKeys = kemKeys;
     }
@@ -53,7 +52,9 @@ public final class Members {
     CryptoUtils.Seeds s = CryptoUtils.deriveSeeds(seed);
     CryptoPQ.KemKeyPair kem = CryptoPQ.generateKemKeys(s.kemSeed);
     CryptoPQ.DsaKeyPair dsa = CryptoPQ.generateDsaKeys(s.dsaSeed);
-    return new MemberInfoBasics(CryptoUtils.getMemberIdFromPubkey(dsa.publicKey), seed, dsa, kem);
+    Arrays.fill(s.kemSeed, (byte) 0); // the keys are made: clear what they were derived from
+    Arrays.fill(s.dsaSeed, (byte) 0);
+    return new MemberInfoBasics(CryptoUtils.getMemberIdFromPubkey(dsa.publicKey), dsa, kem);
   }
 
   /**
@@ -63,7 +64,10 @@ public final class Members {
   public static MemberCredentials createNewCredentials(String name, String role, byte[] rootKey, byte[] initSeed) {
     MemberInfoBasics m = buildMember(initSeed);
     CryptoPQ.Encapsulated enc = CryptoPQ.encapsulate(m.kemKeys.publicKey);
-    byte[] wrapped = AEAD.encrypt(enc.sharedSecret, CryptoUtils.deriveKeyForRole(role, rootKey));
+    byte[] roleKey = CryptoUtils.deriveKeyForRole(role, rootKey);
+    byte[] wrapped = AEAD.encrypt(enc.sharedSecret, roleKey);
+    if (roleKey != rootKey) Arrays.fill(roleKey, (byte) 0); // never zero the caller's root key
+    Arrays.fill(enc.sharedSecret, (byte) 0);
     long ts = System.currentTimeMillis();
 
     Map<String, Object> slot =

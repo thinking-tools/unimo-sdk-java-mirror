@@ -1,6 +1,7 @@
 package com.unimo.sdk.crypto;
 
 import java.security.SecureRandom;
+import java.util.Arrays;
 
 /**
  * A {@link SecureRandom} that dispenses a fixed seed buffer sequentially across
@@ -34,6 +35,7 @@ final class SeedRandom extends SecureRandom {
           "SEED_EXHAUSTED");
     }
     System.arraycopy(seed, pos, bytes, 0, bytes.length);
+    Arrays.fill(seed, pos, pos + bytes.length, (byte) 0); // read once: its copy of the seed is gone once keygen read it
     pos += bytes.length;
   }
 }

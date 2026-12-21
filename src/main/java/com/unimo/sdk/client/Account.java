@@ -1,7 +1,6 @@
 package com.unimo.sdk.client;
 
 import com.unimo.sdk.crypto.CodedException;
-import com.unimo.sdk.client.collections.CollectionController;
 import com.unimo.sdk.client.collections.KVContent;
 import com.unimo.sdk.shared.Json;
 import java.util.List;
@@ -292,5 +291,6 @@ public final class Account {
     if (connection != null) connection.stop();
     vault.disposeCollections();
     ApiClient.cancelCalls(vault);
+    vault.wipeSealKey();
   }
 }

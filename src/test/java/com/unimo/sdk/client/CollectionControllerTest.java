@@ -1,4 +1,4 @@
-package com.unimo.sdk.client.collections;
+package com.unimo.sdk.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -7,7 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.unimo.sdk.client.Tasker;
+import com.unimo.sdk.client.collections.KVContent;
 import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;

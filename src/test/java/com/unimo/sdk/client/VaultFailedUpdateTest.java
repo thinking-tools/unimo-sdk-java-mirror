@@ -3,13 +3,13 @@ package com.unimo.sdk.client;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.unimo.sdk.Client;
 import com.unimo.sdk.client.Members.MemberInfoBasics;
-import com.unimo.sdk.client.collections.CollectionController;
 import com.unimo.sdk.client.collections.KVContent;
 import com.unimo.sdk.crypto.AEAD;
 import com.unimo.sdk.crypto.CodedException;
@@ -19,6 +19,7 @@ import com.unimo.sdk.shared.Consts;
 import com.unimo.sdk.shared.Helpers;
 import com.unimo.sdk.shared.Json;
 import com.unimo.sdk.shared.Validators;
+import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -128,11 +129,11 @@ class VaultFailedUpdateTest {
   @Test
   void aRefreshThatFindsTheManifestAlreadyHeldChangesNothing() throws Exception {
     VaultController vault = login();
-    List<Map<String, Object>> members = vault.getMemberList();
+    Map<String, Object> held = vault.getManifest();
 
     assertFalse(await(vault.timeToFetchUpdate()));
 
-    assertSame(members, vault.getMemberList()); // nothing was verified, unwrapped or decrypted again
+    assertSame(held, vault.getManifest()); // nothing was verified, unwrapped or decrypted again
   }
 
   @Test
@@ -341,9 +342,79 @@ class VaultFailedUpdateTest {
     String sealed = store.get("unimo-manifest-" + laptop.memberId);
     assertNotNull(sealed);
     Map<String, Object> saved =
-        Json.parseObject(new String(AEAD.decrypt(CryptoUtils.hkdf384(laptop.memberSeed, "unimo-cache-v1", 32), Helpers.fromBase64(sealed)), "UTF-8"));
+        Json.parseObject(new String(AEAD.decrypt(CryptoUtils.hkdf384(deviceSeed, "unimo-cache-v1", 32), Helpers.fromBase64(sealed)), "UTF-8"));
     assertEquals(2, ((Number) saved.get("version")).intValue());
     assertEquals(Json.canonical(gateway.committed()), Json.canonical((Map<String, Object>) saved.get("vault")));
+  }
+
+  @Test
+  void theSeedALoginIsGivenIsLeftToTheAppAndWhatItSavesAfterTheAppZeroedItOpensUnderThatSeed() throws Exception {
+    MapStore store = new MapStore();
+    byte[] given = deviceSeed.clone();
+    VaultController vault = await(new Client(gateway.url(), store).login(ACCOUNT, given));
+    assertTrue(Arrays.equals(deviceSeed, given)); // not zeroed under the app: it is the app's to store
+    Arrays.fill(given, (byte) 0); // as an app does once logged in
+
+    await(invite(vault));
+
+    String sealed = store.get("unimo-manifest-" + Members.buildMember(deviceSeed).memberId);
+    AEAD.decrypt(CryptoUtils.hkdf384(deviceSeed, "unimo-cache-v1", 32), Helpers.fromBase64(sealed)); // not under the zeroed seed
+  }
+
+  @Test
+  void theKeyTheSavedManifestIsSealedUnderIsZeroedWhenTheAccountIsDestroyed() throws Exception {
+    Account account = await(new Client(gateway.url(), new MapStore()).loginAccount(ACCOUNT, deviceSeed, false));
+    Field vaultOf = Account.class.getDeclaredField("vault");
+    Field sealKeyOf = VaultController.class.getDeclaredField("sealKey");
+    vaultOf.setAccessible(true);
+    sealKeyOf.setAccessible(true);
+    VaultController vault = (VaultController) vaultOf.get(account);
+    byte[] sealKey = (byte[]) sealKeyOf.get(vault);
+    assertNotNull(sealKey);
+
+    account.destroy();
+    assertTrue(Arrays.equals(new byte[sealKey.length], sealKey));
+    assertNull(sealKeyOf.get(vault)); // nothing is sealed under it after
+  }
+
+  @Test
+  void aMemberListAnAppChangesReachesNeitherTheVaultNorTheKeysOfTheNextRotation() throws Exception {
+    VaultController vault = login();
+    String intruderKem = Helpers.base64(Members.buildMember(seed()).kemKeys.publicKey);
+    for (Map<String, Object> d : vault.getMemberList()) d.put("memberKemPubkey", intruderKem);
+    vault.getMemberList().clear();
+
+    await(addMember(vault, "tablet")); // rotates the vault key, wrapped for each member listed
+
+    assertEquals(3, vault.getMemberList().size());
+    keyOf(gateway.committed(), Members.buildMember(deviceSeed)); // still wrapped for each member's own key
+    keyOf(gateway.committed(), Members.buildMember(recoverySeed));
+  }
+
+  @Test
+  void theSlotAnAddedMemberIsHandedBackIsACopyAndWhatAnAppDoesToItIsNotSigned() throws Exception {
+    VaultController vault = login();
+    Map<String, Object> slot = await(addMember(vault, "phone"));
+    Object phone = slot.get("memberId");
+    slot.put("memberRole", Consts.ROLE_OWNER);
+
+    await(invite(vault)); // the next update signs the manifest held
+    Map<?, ?> signed = (Map<?, ?>) Validators.getMemberFromMemberSlots(memberSlots(gateway.committed()), phone);
+    assertEquals(Consts.ROLE_MEMBER, signed.get("memberRole"));
+  }
+
+  @Test
+  void theCollectionsAnAppIsHandedCannotBeChangedAndWhatItSetsReachesNoManifest() throws Exception {
+    VaultController vault = login();
+    await(vault.createCollection("notes", Consts.COLLECTION_TYPE_KV, new Tasker(gateway.url())));
+
+    assertThrows(UnsupportedOperationException.class, () -> vault.listCollections().clear());
+    assertThrows(UnsupportedOperationException.class, () -> vault.collections.get().clear());
+    vault.collections.set(java.util.Collections.emptyList());
+
+    await(addMember(vault, "tablet")); // rotates, listing the collections again under the new key
+    assertEquals(1, vault.listCollections().size());
+    assertEquals("notes", login().listCollections().get(0).getName());
   }
 
   @Test

@@ -1,7 +1,6 @@
 package com.unimo.sdk.client;
 
 import com.unimo.sdk.client.Members.MemberInfoBasics;
-import com.unimo.sdk.client.collections.CollectionController;
 import com.unimo.sdk.client.collections.KVContent;
 import com.unimo.sdk.crypto.AEAD;
 import com.unimo.sdk.crypto.CodedException;
@@ -16,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -52,6 +52,9 @@ public final class VaultController {
   private volatile String authToken;
   /** Where the manifest this device trusts is kept between logins; null keeps nothing. */
   private final CacheStore cache;
+  /** What that manifest is sealed under: made from the seed at login, which is not kept. Guarded by
+   *  {@code lock}; zeroed and null once the account is destroyed. */
+  private byte[] sealKey;
 
   private final Object lock = new Object();
   private volatile Map<String, Object> vaultManifest;
@@ -91,30 +94,43 @@ public final class VaultController {
   /** Observable list of this vault's collections (decrypted from the manifest at unlock). Listeners
    *  run inside the update that changed the list: they must not wait for another update of this vault. */
   public final ReactiveValue<List<CollectionController>> collections = new ReactiveValue<>(new ArrayList<>());
+  /** The collections listed, held here: {@link #collections} and {@link #listCollections} hand out the list
+   *  unmodifiable, and what is set on {@link #collections} reaches neither the manifest nor a key. */
+  private volatile List<CollectionController> listedCollections = Collections.emptyList();
 
   /** The meter as the gateway last told it (see {@link Account#quota}); null until it has. */
   public final ReactiveValue<Map<String, Object>> quota = new ReactiveValue<>(null);
 
   private VaultController(
-      String serviceUrl, String vaultId, String etag, String authToken, MemberInfoBasics activeMember, CacheStore cache) {
+      String serviceUrl,
+      String vaultId,
+      String etag,
+      String authToken,
+      MemberInfoBasics activeMember,
+      CacheStore cache,
+      byte[] sealKey) {
     this.serviceUrl = serviceUrl;
     this.vaultId = vaultId;
     this.etag = etag;
     this.authToken = authToken;
     this.activeMember = activeMember;
     this.cache = cache;
+    this.sealKey = sealKey;
   }
 
   /**
    * Sign a login request, POST it, and hold the manifest the server answers with: the manifests after
    * the one this device saved last time, each checked against the one before ({@link
-   * Validators#follows}), or, with nothing saved, the server's as it is.
+   * Validators#follows}), or, with nothing saved, the server's as it is. The {@code seed} is not kept: the
+   * session holds the keys made from it, and the caller's seed stays the caller's to zero.
    */
   @SuppressWarnings("unchecked")
   public static CompletableFuture<VaultController> init(
-      String serviceUrl, String accountName, MemberInfoBasics member, CacheStore cache) {
+      String serviceUrl, String accountName, byte[] seed, CacheStore cache) {
+    MemberInfoBasics member = Members.buildMember(seed);
+    byte[] sealKey = cache == null ? null : CryptoUtils.hkdf384(seed, "unimo-cache-v1", 32);
     String name = accountName.trim();
-    ManifestResult saved = readSaved(cache, member, name);
+    ManifestResult saved = readSaved(cache, sealKey, member.memberId, name);
     Map<String, Object> loginPayload =
         Json.obj(
             "accountName", name,
@@ -172,7 +188,8 @@ public final class VaultController {
                       (String) resp.get("vaultEtag"),
                       (String) resp.get("authToken"),
                       member,
-                      cache);
+                      cache,
+                      sealKey);
               vc.hold(start);
               vc.takeQuota(resp);
               // Signed by a manager it does not know: the manifests in between show who added that one.
@@ -183,27 +200,27 @@ public final class VaultController {
                     vc.save();
                     return vc;
                   });
+            })
+        .whenComplete(
+            (vc, failure) -> {
+              if (failure != null && sealKey != null) Arrays.fill(sealKey, (byte) 0); // no session keeps it
             });
   }
 
-  private static String savedKey(MemberInfoBasics member) {
-    return "unimo-manifest-" + member.memberId;
-  }
-
-  private static byte[] savedSealKey(MemberInfoBasics member) {
-    return CryptoUtils.hkdf384(member.memberSeed, "unimo-cache-v1", 32);
+  private static String savedKey(String memberId) {
+    return "unimo-manifest-" + memberId;
   }
 
   /** The manifest this device saved, still valid and of {@code accountName}; null when there is none. An
    *  entry that does not open is dropped. Same entry as the TS SDK's cache. */
   @SuppressWarnings("unchecked")
-  private static ManifestResult readSaved(CacheStore cache, MemberInfoBasics member, String accountName) {
+  private static ManifestResult readSaved(CacheStore cache, byte[] sealKey, String memberId, String accountName) {
     if (cache == null) return null;
-    String sealed = cache.getItem(savedKey(member));
+    String sealed = cache.getItem(savedKey(memberId));
     if (sealed == null) return null;
     try {
       Map<String, Object> entry =
-          Json.parseObject(new String(AEAD.decrypt(savedSealKey(member), Helpers.fromBase64(sealed)), StandardCharsets.UTF_8));
+          Json.parseObject(new String(AEAD.decrypt(sealKey, Helpers.fromBase64(sealed)), StandardCharsets.UTF_8));
       Map<String, Object> vault = (Map<String, Object>) entry.get("vault");
       if (!Validators.isValidVaultManifest(vault, Consts.VAULT_TYPE_ACCOUNT) || !accountName.equals(payloadOf(vault).get("name"))) {
         return null;
@@ -211,7 +228,7 @@ public final class VaultController {
       return new ManifestResult(vault, ((Number) entry.get("version")).intValue());
     } catch (RuntimeException unreadable) {
       System.err.println("[Vault] saved manifest unreadable, dropping: " + unreadable);
-      cache.removeItem(savedKey(member));
+      cache.removeItem(savedKey(memberId));
       return null;
     }
   }
@@ -220,14 +237,23 @@ public final class VaultController {
   private void save() {
     if (cache == null) return;
     try {
-      Map<String, Object> entry;
+      byte[] sealed;
       synchronized (lock) {
-        entry = Json.obj("vault", vaultManifest, "version", manifestVersion, "etag", etag);
+        if (sealKey == null) return; // destroyed
+        Map<String, Object> entry = Json.obj("vault", vaultManifest, "version", manifestVersion, "etag", etag);
+        sealed = AEAD.encrypt(sealKey, Helpers.utf8(Json.canonical(entry)));
       }
-      byte[] sealed = AEAD.encrypt(savedSealKey(activeMember), Helpers.utf8(Json.canonical(entry)));
-      cache.setItem(savedKey(activeMember), Helpers.base64(sealed));
+      cache.setItem(savedKey(activeMember.memberId), Helpers.base64(sealed));
     } catch (RuntimeException e) {
       System.err.println("[Vault] saving the manifest failed: " + e);
+    }
+  }
+
+  /** Zero the key the saved manifest is sealed under: nothing is saved after. */
+  void wipeSealKey() {
+    synchronized (lock) {
+      if (sealKey != null) Arrays.fill(sealKey, (byte) 0);
+      sealKey = null;
     }
   }
 
@@ -267,7 +293,12 @@ public final class VaultController {
 
     byte[] shared =
         CryptoPQ.decapsulate(activeMember.kemKeys, Helpers.fromBase64((String) slot.get("memberKemCiphertext")));
-    byte[] roleKey = AEAD.decrypt(shared, Helpers.fromBase64((String) slot.get("memberVaultKeyWrapped")));
+    byte[] roleKey;
+    try {
+      roleKey = AEAD.decrypt(shared, Helpers.fromBase64((String) slot.get("memberVaultKeyWrapped")));
+    } finally {
+      Arrays.fill(shared, (byte) 0);
+    }
     boolean isManager = Consts.isManagerRole((String) slot.get("memberRole"));
     byte[] managerKey = isManager ? Members.getManagerKey(roleKey) : null;
     List<Map<String, Object>> members =
@@ -717,7 +748,7 @@ public final class VaultController {
     // Each collection gets a new key with the vault's, so what is written from now on is under keys a removed
     // device never had; the earlier ones stay for what is not saved again yet (it is rewritten whole when it is).
     List<Object> minimal = new ArrayList<>();
-    for (CollectionController c : collections.get()) {
+    for (CollectionController c : listedCollections) {
       List<byte[]> keys = new ArrayList<>();
       keys.add(AEAD.generateRawAEADKeyData());
       keys.addAll(c.keys());
@@ -786,7 +817,11 @@ public final class VaultController {
               rotateAndRewrapForMembers(newSlots, newDetails);
               return true;
             })
-        .thenApply(x -> Validators.getMemberFromMemberSlots(slots(), memberId));
+        .thenApply(
+            x -> {
+              Map<String, Object> slot = Validators.getMemberFromMemberSlots(slots(), memberId);
+              return slot == null ? null : new LinkedHashMap<>(slot); // a copy: the held slot is signed with the next update
+            });
   }
 
   /** Add a member from a seed (derives its keypair, then {@link #addMemberByPublicKeys}). */
@@ -868,7 +903,7 @@ public final class VaultController {
    */
   private void mergeCollections(List<CollectionController> listed) {
     Map<String, CollectionController> unlisted = new HashMap<>();
-    for (CollectionController c : collections.get()) unlisted.put(c.getId(), c);
+    for (CollectionController c : listedCollections) unlisted.put(c.getId(), c);
     List<CollectionController> merged = new ArrayList<>();
     for (CollectionController fresh : listed) {
       CollectionController existing = unlisted.remove(fresh.getId());
@@ -878,12 +913,17 @@ public final class VaultController {
       }
       merged.add(existing != null ? existing : fresh);
     }
-    collections.set(merged);
+    setCollections(merged);
     for (CollectionController c : unlisted.values()) if (!pendingCollections.contains(c)) c.dispose();
   }
 
+  private void setCollections(List<CollectionController> list) {
+    listedCollections = Collections.unmodifiableList(new ArrayList<>(list));
+    collections.set(listedCollections);
+  }
+
   public List<CollectionController> listCollections() {
-    return collections.get();
+    return listedCollections;
   }
 
   /**
@@ -894,7 +934,7 @@ public final class VaultController {
   public CompletableFuture<KVContent> createCollection(String name, String type, Tasker tasker) {
     if (!Validators.isValidCollectionName(name)) throw new CodedException("Invalid collection name", "INVALID_COLLECTION_NAME");
     if (!Validators.isValidCollectionType(type)) throw new CodedException("Invalid collection type", "INVALID_COLLECTION_TYPE");
-    requireUnusedName(name, collections.get());
+    requireUnusedName(name, listedCollections);
     requireUnusedName(name, pendingCollections);
     if (!isManagerMember || collectionsKey == null) {
       throw new CodedException("Only manager members can create collections", "NOT_MANAGER");
@@ -928,11 +968,11 @@ public final class VaultController {
     if (!pendingCollections.contains(col)) {
       throw new CodedException("Logged out while the collection was created", "CREATE_ABANDONED");
     }
-    requireUnusedName(col.getName(), collections.get());
+    requireUnusedName(col.getName(), listedCollections);
     // A new list, never an edit in place: other threads iterate the one they hold.
-    List<CollectionController> grown = new ArrayList<>(collections.get());
+    List<CollectionController> grown = new ArrayList<>(listedCollections);
     grown.add(col);
-    collections.set(grown);
+    setCollections(grown);
     encryptAndUpdateCollectionsList(grown);
     return true;
   }
@@ -944,12 +984,12 @@ public final class VaultController {
   }
 
   public CompletableFuture<KVContent> getCollectionByName(Tasker tasker, String name) {
-    for (CollectionController c : collections.get()) if (name.equals(c.getName())) return c.load(tasker, true);
+    for (CollectionController c : listedCollections) if (name.equals(c.getName())) return c.load(tasker, true);
     return CompletableFuture.completedFuture(null);
   }
 
   public CompletableFuture<KVContent> getCollectionById(Tasker tasker, String colId) {
-    for (CollectionController c : collections.get()) if (colId.equals(c.getId())) return c.load(tasker, true);
+    for (CollectionController c : listedCollections) if (colId.equals(c.getId())) return c.load(tasker, true);
     return CompletableFuture.completedFuture(null);
   }
 
@@ -961,9 +1001,9 @@ public final class VaultController {
             () -> {
               CollectionController col = findCollection(colId);
               if (col == null) throw new CodedException("Collection not found", "COLLECTION_NOT_FOUND");
-              if (!newName.equals(col.getName())) requireUnusedName(newName, collections.get());
+              if (!newName.equals(col.getName())) requireUnusedName(newName, listedCollections);
               col.setName(newName, activeMember.memberId);
-              encryptAndUpdateCollectionsList(collections.get());
+              encryptAndUpdateCollectionsList(listedCollections);
               return true;
             })
         .thenApply(x -> true);
@@ -977,7 +1017,7 @@ public final class VaultController {
     // Once the update is taken, the merge it ends with disposes the controller.
     return saveUpdate(
             () -> {
-              List<CollectionController> kept = new ArrayList<>(collections.get());
+              List<CollectionController> kept = new ArrayList<>(listedCollections);
               if (!kept.removeIf(c -> colId.equals(c.getId()))) return false; // not listed (any more): another device was first
               encryptAndUpdateCollectionsList(kept);
               return true;
@@ -1014,14 +1054,14 @@ public final class VaultController {
     List<CollectionController> ended;
     synchronized (lock) {
       pendingCollections.clear();
-      ended = collections.get();
-      collections.set(decryptCollectionsList(payload(), collectionsKey));
+      ended = listedCollections;
+      setCollections(decryptCollectionsList(payload(), collectionsKey));
     }
     for (CollectionController c : ended) c.dispose();
   }
 
   private CollectionController findCollection(String colId) {
-    for (CollectionController c : collections.get()) if (colId.equals(c.getId())) return c;
+    for (CollectionController c : listedCollections) if (colId.equals(c.getId())) return c;
     return null;
   }
 
@@ -1232,20 +1272,16 @@ public final class VaultController {
     return isManagerMember;
   }
 
-  public Map<String, Object> getManifest() {
+  /** The manifest held, live: for the SDK and its tests, since a change to it is signed with the next update. */
+  Map<String, Object> getManifest() {
     return vaultManifest;
   }
 
-  public byte[] getVaultKey() {
-    return aeadVaultKey;
-  }
-
-  public byte[] getCollectionsKey() {
-    return collectionsKey;
-  }
-
+  /** The member list as copies: what an app does to them does not reach the keys a rotation wraps. */
   public List<Map<String, Object>> getMemberList() {
-    return memberList;
+    List<Map<String, Object>> copies = new ArrayList<>();
+    for (Map<String, Object> d : memberList) copies.add(new LinkedHashMap<>(d));
+    return copies;
   }
 
   /** Headers required by the authenticated routes ({@code x-vault-id} / {@code x-member-id}), and

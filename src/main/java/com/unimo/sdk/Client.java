@@ -41,23 +41,15 @@ public final class Client {
     this.cache = cache;
   }
 
-  /** Outcome of {@link #register}: the two provisioned devices + their recoverable seeds. */
+  /** Outcome of {@link #register}: the seeds of the two provisioned devices. The caller keeps the device seed
+   *  where it keeps secrets, shows the recovery seed once, and zeroes both when done: the SDK keeps neither. */
   public static final class RegisterResult {
     public final boolean ok;
-    public final MemberCredentials deviceCredentials;
-    public final MemberCredentials recoveryDeviceCredentials;
     public final byte[] recoverySeed;
     public final byte[] thisDeviceSeed;
 
-    RegisterResult(
-        boolean ok,
-        MemberCredentials deviceCredentials,
-        MemberCredentials recoveryDeviceCredentials,
-        byte[] recoverySeed,
-        byte[] thisDeviceSeed) {
+    RegisterResult(boolean ok, byte[] recoverySeed, byte[] thisDeviceSeed) {
       this.ok = ok;
-      this.deviceCredentials = deviceCredentials;
-      this.recoveryDeviceCredentials = recoveryDeviceCredentials;
       this.recoverySeed = recoverySeed;
       this.thisDeviceSeed = thisDeviceSeed;
     }
@@ -110,12 +102,14 @@ public final class Client {
     Map<String, Object> managerArea =
         Json.obj(
             "v", Consts.MANAGER_AREA_VERSION,
-            "accountSeed", Helpers.base64(accountMember.memberSeed),
+            "accountSeed", Helpers.base64(accountSeed),
             "invites", Json.arr());
+    Arrays.fill(accountSeed, (byte) 0);
     String encryptedManagerArea = Helpers.base64(AEAD.encrypt(managersKey, Helpers.utf8(Json.canonical(managerArea))));
     String encryptedMemberList =
         Members.encryptMemberList(
             Json.arr(thisDevice.memberEncryptedDetail, recovery.memberEncryptedDetail), managersKey);
+    Arrays.fill(managersKey, (byte) 0);
 
     String timestamp = Helpers.isoNow();
     Map<String, Object> payload =
@@ -148,13 +142,14 @@ public final class Client {
               if (!Boolean.TRUE.equals(resp.get("ok"))) {
                 throw new CodedException(String.valueOf(resp.getOrDefault("message", "Registration failed")), "REGISTER_FAILED");
               }
-              return new RegisterResult(true, thisDevice, recovery, recoverySeed, thisDeviceSeed);
+              return new RegisterResult(true, recoverySeed, thisDeviceSeed);
             });
   }
 
-  /** Authenticate with a device seed; returns an unlocked {@link VaultController}. */
+  /** Authenticate with a device seed, which the session does not keep: the caller's to zero. Returns an
+   *  unlocked {@link VaultController}. */
   public CompletableFuture<VaultController> login(String accountName, byte[] deviceSeed) {
-    return VaultController.init(serviceUrl, accountName, Members.buildMember(deviceSeed), cache);
+    return VaultController.init(serviceUrl, accountName, deviceSeed, cache);
   }
 
   /** Like {@link #login} but returns an {@link Account} (Tasker + Billing + optional live WS). */
@@ -182,6 +177,7 @@ public final class Client {
     byte[] secret = Invites.decodeInviteCode(code);
     String inviteId = Invites.deriveInviteId(secret);
     byte[] channelKey = Invites.deriveChannelKey(secret);
+    Arrays.fill(secret, (byte) 0);
     byte[] seed = deviceSeed != null ? deviceSeed : CryptoUtils.generateRandomBytes(Consts.DEFAULT_SEED_LENGTH_BYTES);
     MemberInfoBasics member = Members.buildMember(seed);
     Map<String, Object> payload =
@@ -192,6 +188,7 @@ public final class Client {
             "requestedName", requestedName.trim(),
             "timestamp", System.currentTimeMillis());
     String sealed = Invites.sealClaim(channelKey, payload, member.dsaKeys);
+    Arrays.fill(channelKey, (byte) 0);
     return ApiClient.makeRequest(
             "POST", serviceUrl + "/api/auth/invite/" + inviteId + "/claim", Json.obj("sealed", sealed))
         .thenApply(

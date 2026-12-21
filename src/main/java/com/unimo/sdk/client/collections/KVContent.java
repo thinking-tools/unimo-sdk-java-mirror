@@ -24,7 +24,7 @@ import java.util.Set;
  * Port of {@code sdk/ts/src_ts/client/collections/KV.ts}. A key→value map collection whose values
  * are JSON-compatible ({@code String}, {@code Long}, {@code Double}, {@code Boolean}, nested
  * {@code Map}/{@code List}, or null). Local edits stay unsaved ops until the owning
- * {@link CollectionController} persists them. The reactive {@link #data} drives UI bindings.
+ * {@link com.unimo.sdk.client.CollectionController} persists them. The reactive {@link #data} drives UI bindings.
  *
  * <p>Threads (Java only; the TS original has one): the app's thread, the save timer and the network
  * threads all come here, so every method holds this object's lock. Listeners of {@link #data} and
