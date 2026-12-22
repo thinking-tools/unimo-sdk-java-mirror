@@ -765,7 +765,13 @@ class VaultFailedUpdateTest {
     // Intentionally do NOT call phone.onRevoked(...)
     await(laptop.removeMember(Members.buildMember(phoneSeed).memberId));
 
-    assertEquals(VaultController.ReauthOutcome.REVOKED, await(phone.vault().reauth()));
+    // The stand-in answers no socket upgrade, so the connection reauths by itself: this may join one begun before the removal.
+    VaultController.ReauthOutcome outcome = await(phone.vault().reauth());
+    long deadline = System.currentTimeMillis() + 5_000;
+    while (outcome != VaultController.ReauthOutcome.REVOKED && System.currentTimeMillis() < deadline) {
+      outcome = await(phone.vault().reauth());
+    }
+    assertEquals(VaultController.ReauthOutcome.REVOKED, outcome);
     // Connection must already be stopped so a subsequent networkAvailable() cannot reopen it.
     AtomicInteger opened = new AtomicInteger();
     phone.connection().socketFactory = (req, listener) -> {
