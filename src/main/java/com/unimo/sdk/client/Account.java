@@ -56,14 +56,14 @@ public final class Account {
         () -> {
           if (this.connection != null) this.connection.stop();
           Runnable cb = onRevokedCallback;
-          if (cb != null) cb.run();
+          if (cb != null && !destroyed) cb.run(); // a reauth that answers after destroy() is nobody's
         };
     vault.onTokenRefreshed =
         () -> {
           if (this.connection != null) this.connection.noteTokenRefreshed();
           flushFailedCollections();
           Runnable cb = onTokenRefreshedCallback;
-          if (cb != null && !destroyed) cb.run(); // a reauth that answers after destroy() is nobody's
+          if (cb != null && !destroyed) cb.run(); // destroy() may have come while it flushed
         };
     if (this.connection != null) this.connection.start();
   }
@@ -84,7 +84,7 @@ public final class Account {
   /** Called, from an SDK thread, when a reauth is definitively refused (401/403/404/426, or 2xx
    *  without a usable token — e.g. clock skew, deleted account, version skew). */
   public void onAuthRejected(Consumer<CodedException> callback) {
-    vault.onAuthRejected = callback;
+    vault.onAuthRejected = untilDestroyed(callback);
   }
 
   /** Have the gateway issue a new token, for requests made outside the SDK with {@code authedHeaders}. */
@@ -103,7 +103,14 @@ public final class Account {
    *  the one this device holds). What was asked for fails with the same error. It may run inside the pull that
    *  caught it, under the collection's lock: it must not block. */
   public void onUntrusted(Consumer<CodedException> callback) {
-    vault.onUntrusted = callback;
+    vault.onUntrusted = untilDestroyed(callback);
+  }
+
+  /** {@code callback}, silent from {@link #destroy} on: a reauth or pull that answers after it is nobody's. */
+  private Consumer<CodedException> untilDestroyed(Consumer<CodedException> callback) {
+    return callback == null ? null : e -> {
+      if (!destroyed) callback.accept(e);
+    };
   }
 
   public VaultController vault() {
@@ -294,11 +301,13 @@ public final class Account {
    * never uploads, and a later one fails as {@code DISPOSED}), and this account gives out no more.
    * Its vault ends with it: a request of that vault still on its way fails at once, as on a lost
    * connection, so nobody waiting for one waits out its timeout, and one made later fails the same
-   * way, unsent. The gateway is told to forget the session's token. Log in again for a vault that
-   * works. Flush what must be kept before calling this.
+   * way, unsent. The gateway is told to forget the session's token. From here on the account calls none
+   * of its callbacks or remote-change listeners (one an SDK thread is calling already may still run).
+   * Log in again for a vault that works. Flush what must be kept before calling this.
    */
   public void destroy() {
     destroyed = true;
+    tasker.destroy();
     if (connection != null) connection.stop();
     vault.disposeCollections();
     ApiClient.cancelCalls(vault);

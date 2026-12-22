@@ -80,8 +80,8 @@ public final class Tasker {
   private final Connection connection; // null = no live watch (keepAlive=false)
   private final Map<String, VaultWatch> watches = new ConcurrentHashMap<>();
   private final Set<Consumer<String>> remoteChangeListeners = ConcurrentHashMap.newKeySet();
-  /** The retry each watch waits on, one at most: dropped with the watch. */
-  private final Map<Watch, ScheduledFuture<?>> retries = new ConcurrentHashMap<>();
+  /** The retry each watch waits on, one at most: dropped with the watch. Package-private for tests. */
+  final Map<Watch, ScheduledFuture<?>> retries = new ConcurrentHashMap<>();
   /** Run each time the gateway refuses an upload for the plan's space: the meter has moved. Wired by {@link Account}. */
   volatile Runnable onStorageFull = () -> {};
 
@@ -257,6 +257,15 @@ public final class Tasker {
     if (retry != null) retry.cancel(false);
   }
 
+  /** For {@link Account#destroy}: nothing is watched or asked again from here on, and a refresh or adopted manifest
+   *  still on its way tells no listener. */
+  void destroy() {
+    remoteChangeListeners.clear();
+    watches.clear();
+    for (ScheduledFuture<?> retry : retries.values()) retry.cancel(false);
+    retries.clear();
+  }
+
   private boolean isWatched(Watch watch) {
     for (VaultWatch w : watches.values()) if (w.manifest == watch || w.files.containsValue(watch)) return true;
     return false;
@@ -317,6 +326,7 @@ public final class Tasker {
             if (Boolean.TRUE.equals(changed)) announce(fileId);
             return;
           }
+          if (!isWatched(watch)) return; // unwatched, or the tasker destroyed, meanwhile: nothing to ask again or report
           if (!isTransient(err)) {
             System.err.println("[Tasker] watch refresh failed: " + err);
             return;
@@ -419,7 +429,7 @@ public final class Tasker {
    * The remote head is not the version the caller pinned (or {@code expectedVersion=0} asserted a
    * first write and the file exists). Committing over it would silently clobber the other writer,
    * so the conflict goes to the caller to pull + merge + retry (CollectionController.save branches
-   * on a "CAS"/"VERSION_MISMATCH" message).
+   * on the code).
    */
   private static CodedException casMismatch(Integer expectedVersion, Object remoteHead) {
     return new CodedException(

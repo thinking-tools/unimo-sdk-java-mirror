@@ -1,5 +1,7 @@
 # unimo-sdk-java
 
+[![ci](https://code.nolog.cz/thinking.tools/unimo-sdk-java/actions/workflows/ci.yml/badge.svg?branch=main&label=ci)](https://code.nolog.cz/thinking.tools/unimo-sdk-java/actions?workflow=ci.yml)
+[![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fcode.nolog.cz%2Fthinking.tools%2Funimo-sdk-java%2Fraw%2Fbranch%2Fbadges%2Fcoverage.json)](https://code.nolog.cz/thinking.tools/unimo-sdk-java/actions?workflow=ci.yml)
 [![Release](https://jitpack.io/v/org.codeberg.thinking_tools/unimo-sdk-java.svg)](https://jitpack.io/#org.codeberg.thinking_tools/unimo-sdk-java)
 
 Java/Android port of the TypeScript E2EE client SDK (`sdk/ts`). Post-quantum (ML-DSA-87 +

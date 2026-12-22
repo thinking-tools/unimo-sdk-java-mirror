@@ -361,7 +361,7 @@ class ConnectionRecoveryTest {
   @Test
   void aQuietOpenSocketIsPingedAndDroppedWhenNothingAnswers() throws Exception {
     Harness h = new Harness(f -> CompletableFuture.completedFuture(VaultController.ReauthOutcome.REFRESHED));
-    h.conn.probeTimeoutMs = 50;
+    h.conn.probeTimeoutMs = 1;
     h.conn.start();
     FakeSocket s = h.sockets.get(0);
     s.open();
@@ -370,13 +370,14 @@ class ConnectionRecoveryTest {
     assertTrue(s.sent.isEmpty());
 
     h.now.addAndGet(5_000);
+    s.beforeSend = () -> s.message("{\"type\":\"pong\"}"); // in time, however slow this machine is
     h.conn.networkAvailable();
     assertEquals(Collections.singletonList(PING), s.sent);
-    s.message("{\"type\":\"pong\"}");
-    Thread.sleep(200);
+    Connection.SCHED.schedule(() -> {}, h.conn.probeTimeoutMs, TimeUnit.MILLISECONDS).get(); // after the probe's own time
     assertFalse(s.canceled, "an answered probe dropped the socket");
 
     h.now.addAndGet(5_000);
+    s.beforeSend = null;
     h.conn.probe(); // app resume: the same check
     assertEquals(2, s.sent.size());
     h.awaitSockets(2);
@@ -519,23 +520,67 @@ class ConnectionRecoveryTest {
     assertEquals("CONNECTION_CLOSED: WebSocket not connected", failureOf(h.conn.request("r", Json.obj()).waitForOpen().send()));
   }
 
-  @Test
-  void pastTheReauthCapARequestNeitherReopensNorReauthsButTheNetworkComingBackDoes() throws Exception {
+  /**
+   * A started connection whose every upgrade is refused though every reauth succeeds (a proxy refusing WebSockets),
+   * six times over: its streak is past the cap. Requests that wait for the socket probe it meanwhile, which must not
+   * start the count over.
+   */
+  private static Harness pastTheReauthCap() {
     Harness h = new Harness(f -> CompletableFuture.completedFuture(VaultController.ReauthOutcome.REFRESHED));
     h.conn.start();
-    // Every upgrade refused though every reauth succeeds (a proxy refusing WebSockets): the streak passes the cap.
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 6; i++) {
+      h.conn.probe(); // a handshake is under way: left alone
+      h.sockets.get(i).failUpgrade(401);
+      h.conn.probe(); // the next try waits: made at once
+    }
+    assertEquals(6, h.sockets.size(), "a probe started the count over");
+    return h;
+  }
+
+  @Test
+  void pastTheReauthCapARequestNeitherReopensNorReauthsButTheNetworkComingBackDoes() throws Exception {
+    Harness h = pastTheReauthCap();
+    for (int i = 6; i < 8; i++) {
       h.awaitSockets(i + 1);
       h.sockets.get(i).failUpgrade(401);
     }
-    assertEquals(7, h.reauthArgs.size());
+    assertTrue(h.conn.reconnectTask.getDelay(TimeUnit.MILLISECONDS) > 500, "a refreshed token still reset the backoff");
 
     h.conn.probe(); // app resume, and every request that waits for the socket
     assertEquals("CONNECTION_CLOSED: WebSocket not connected", failureOf(h.conn.request("r", Json.obj()).waitForOpen(50).send()));
-    assertEquals(7, h.sockets.size(), "a request restarted the loop the cap ended");
-    assertEquals(7, h.reauthArgs.size());
+    assertEquals(8, h.sockets.size(), "a request restarted the loop the cap ended");
+    assertEquals(8, h.reauthArgs.size());
 
-    h.conn.networkAvailable(); // an OS signal starts over
+    h.conn.networkAvailable(); // an OS signal starts over: at once, with the first wait again, and probes count
+    assertEquals(9, h.sockets.size());
+    h.sockets.get(8).timeOut();
+    assertTrue(h.conn.reconnectTask.getDelay(TimeUnit.MILLISECONDS) <= 312);
+    h.conn.probe();
+    assertEquals(10, h.sockets.size());
+    h.conn.stop();
+  }
+
+  @Test
+  void aSocketThatOpensEndsTheReauthStreak() throws Exception {
+    Harness h = pastTheReauthCap();
+    h.awaitSockets(7);
+    h.sockets.get(6).open();
+    h.sockets.get(6).closeFromServer(1008, "expired");
+
+    h.conn.probe();
+    assertEquals(8, h.sockets.size());
+    h.conn.stop();
+  }
+
+  @Test
+  void aStartAfterAStopForgetsTheReauthStreakAndTheBackoff() {
+    Harness h = pastTheReauthCap();
+    h.conn.stop();
+    h.conn.start();
+    h.sockets.get(6).timeOut();
+
+    assertTrue(h.conn.reconnectTask.getDelay(TimeUnit.MILLISECONDS) <= 312, "not the first wait");
+    h.conn.probe();
     assertEquals(8, h.sockets.size());
     h.conn.stop();
   }

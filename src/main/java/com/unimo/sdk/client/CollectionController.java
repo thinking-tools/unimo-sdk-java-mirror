@@ -90,8 +90,10 @@ public final class CollectionController {
   private boolean disposed;
   /** Saves that failed in a row: a conflict that will not resolve, or a server that is down, is not hammered. */
   private int failedSaves;
-  /** Done once the last save asked for is over: the next one starts then (see {@link #save()}). */
+  /** Ends as the last save asked for does: the next one starts then (see {@link #save()}). */
   private CompletableFuture<Void> lastSave = CompletableFuture.completedFuture(null);
+  /** Whether that save has yet to begin. */
+  private boolean saveWaits;
   /** Package-private seam for fast retry tests. */
   long syncDebounceMs = SYNC_DEBOUNCE_MS;
 
@@ -267,18 +269,28 @@ public final class CollectionController {
    * collection with unsaved edits fails as {@code DISPOSED}.
    *
    * <p>One save at a time, so one upload at a time: the content forgets what an upload carried
-   * only while no later save has begun ({@link KVContent#clearPending}). The TS original aborts
-   * the earlier upload; an upload here cannot be aborted, so the later save waits for it.
+   * only while no later save has begun ({@link KVContent#clearPending}), so a later save waits for
+   * the one in flight. One waits at most: it carries every edit made until it begins, so whoever asks
+   * for a save meanwhile shares it. Cancelling the future does not end the save.
    */
   public CompletableFuture<Void> save() {
     CompletableFuture<Void> over = new CompletableFuture<>();
     CompletableFuture<Void> earlier;
     synchronized (lock) {
+      if (saveWaits) return lastSave.thenApply(x -> x);
+      saveWaits = true;
       earlier = lastSave;
       lastSave = over;
     }
-    return earlier
-        .thenCompose(x -> save(SAVE_ATTEMPTS))
+    earlier
+        .exceptionally(err -> null) // told to whoever asked for that one
+        .thenCompose(
+            x -> {
+              synchronized (lock) {
+                saveWaits = false; // before the edits are read: one made from here on needs a save of its own
+              }
+              return save(SAVE_ATTEMPTS);
+            })
         .whenComplete(
             (saved, err) -> {
               KVContent kv;
@@ -289,8 +301,10 @@ public final class CollectionController {
                 retry = err != null && !disposed && contentSub != null && Tasker.isTransient(err);
               }
               if (retry && kv != null && kv.hasPending()) scheduleSave();
-              over.complete(null);
+              if (err == null) over.complete(null);
+              else over.completeExceptionally(err);
             });
+    return over.thenApply(x -> x); // the caller's own: `over`, cancelled, would start the next save too early
   }
 
   private CompletableFuture<Void> save(int attemptsLeft) {
@@ -307,6 +321,9 @@ public final class CollectionController {
     // it would overwrite what the merge brought.
     synchronized (kv) {
       if (!kv.hasPending()) return CompletableFuture.completedFuture(null);
+      synchronized (lock) {
+        if (syncTask != null) syncTask.cancel(false); // every edit so far goes in this save: one scheduled for them would only repeat it
+      }
       sent = kv.beginSave();
       blob = serialize();
       expected = getVersion();
@@ -334,7 +351,8 @@ public final class CollectionController {
                   // over what that version holds. Merged again without them, the later version wins where it
                   // changed the same keys. From what that pull merged: a download now could fail or find a replica
                   // behind, and the next save would upload these edits over that version.
-                  if (overtaken) kv.merge(KVContent.deserialize(pulled));
+                  // None pulled: the first load brought that version while a gateway took this save's pin of 0.
+                  if (overtaken && pulled != null) kv.merge(KVContent.deserialize(pulled));
                 }
                 return CompletableFuture.<Void>completedFuture(null);
               }
@@ -606,10 +624,12 @@ public final class CollectionController {
     return t;
   }
 
+  /** Another device stored a version first: {@link Tasker#upload} says so by its code, which no other failure's
+   *  wording can pass for. */
   private static boolean isCasError(Throwable err) {
     Throwable t = unwrap(err);
-    if (t instanceof CodedException && "CAS_FAILED".equals(((CodedException) t).getCode())) return true;
-    String m = t.getMessage();
-    return m != null && (m.contains("CAS") || m.contains("VERSION_MISMATCH"));
+    if (!(t instanceof CodedException)) return false;
+    String code = ((CodedException) t).getCode();
+    return "VERSION_MISMATCH".equals(code) || "CAS_FAILED".equals(code);
   }
 }

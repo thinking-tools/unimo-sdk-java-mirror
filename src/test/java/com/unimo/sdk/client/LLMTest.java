@@ -62,4 +62,48 @@ class LLMTest {
     assertEquals("hello", turn.get(1, TimeUnit.SECONDS).text);
     c.stop();
   }
+
+  @Test
+  void streamsDeltasToCallbackCancelsWithLlmCancelAndSurfacesGatewayErrors() throws Exception {
+    List<ConnectionRecoveryTest.FakeSocket> sockets = new CopyOnWriteArrayList<>();
+    Connection c = ConnectionRecoveryTest.fakeConnection(sockets);
+    ConnectionRecoveryTest.FakeSocket ws = sockets.get(0);
+    ws.open();
+    LLM llm = new LLM(c);
+
+    assertEquals("EMPTY_MESSAGES", assertThrows(CodedException.class, () -> llm.complete(null)).getCode());
+
+    // 1. Multiple deltas delivered in order; non-String delta ignored; null finishReason handled.
+    List<String> deltas = new CopyOnWriteArrayList<>();
+    LLM.Options opts = new LLM.Options();
+    opts.onDelta = deltas::add;
+    CompletableFuture<LLM.Turn> turn = llm.complete(Collections.singletonList(new LLM.Message("user", "hi")), opts);
+    Object id0 = Json.parseObject(ws.sent.get(0)).get("id");
+    ws.message(Json.canonical(Json.obj("type", "llm:delta", "id", id0, "delta", 42L))); // non-String ignored
+    ws.message(Json.canonical(Json.obj("type", "llm:delta", "id", id0, "delta", "He")));
+    ws.message(Json.canonical(Json.obj("type", "llm:delta", "id", id0, "delta", "llo")));
+    ws.message(Json.canonical(Json.obj("type", "llm:end", "id", id0, "usage", Json.obj("prompt_tokens", "bad", "completion_tokens", 2, "total_tokens", 2))));
+    LLM.Turn res = turn.get(1, TimeUnit.SECONDS);
+    assertEquals("Hello", res.text);
+    assertEquals(Arrays.asList("He", "llo"), deltas);
+    assertNull(res.finishReason);
+    assertEquals(0, res.usage.promptTokens);
+    assertEquals(2, res.usage.totalTokens);
+
+    // 2. Cancelling the returned Turn future sends llm:cancel with matching id.
+    CompletableFuture<LLM.Turn> cancelled = llm.complete(Collections.singletonList(new LLM.Message("user", "cancel me")));
+    Object id1 = Json.parseObject(ws.sent.get(1)).get("id");
+    cancelled.cancel(false);
+    Map<String, Object> cancelFrame = Json.parseObject(ws.sent.get(2));
+    assertEquals("llm:cancel", cancelFrame.get("type"));
+    assertEquals(id1, cancelFrame.get("id"));
+
+    // 3. Gateway error frame rejects with gateway error code.
+    CompletableFuture<LLM.Turn> errored = llm.complete(Collections.singletonList(new LLM.Message("user", "fail")));
+    Object id2 = Json.parseObject(ws.sent.get(3)).get("id");
+    ws.message(Json.canonical(Json.obj("type", "error", "id", id2, "code", "UPSTREAM", "error", "model down")));
+    Throwable cause = assertThrows(java.util.concurrent.ExecutionException.class, () -> errored.get(1, TimeUnit.SECONDS)).getCause();
+    assertEquals("UPSTREAM", ((CodedException) cause).getCode());
+    c.stop();
+  }
 }

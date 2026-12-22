@@ -59,10 +59,26 @@ final class StandInGateway {
   final Map<String, String> logoutAuth = new ConcurrentHashMap<>();
   /** Every request, as "METHOD /path". */
   final List<String> requests = new CopyOnWriteArrayList<>();
+  /** Last request body parsed as JSON, per "METHOD /path". */
+  final Map<String, Map<String, Object>> requestBodies = new ConcurrentHashMap<>();
+  /** Invite records keyed by inviteId (role, status, sealed). */
+  final Map<String, Map<String, Object>> invites = new ConcurrentHashMap<>();
+  /** Optional one-shot overrides for invite, email, register, login, reauth, billing, manifest, and storage tests. */
+  volatile Map<String, Object> nextInviteAnswer;
+  volatile String nextInviteRawBody;
+  volatile int nextInviteRawStatus;
+  volatile int nextEmailStatus;
+  volatile Map<String, Object> nextRegisterAnswer;
+  volatile Map<String, Object> nextLoginAnswer;
+  volatile String nextReauthRawBody;
+  volatile int nextStorageDeleteStatus;
+  volatile Map<String, Object> billingPlansAnswer;
+  volatile boolean badManifestFetchBody;
   private final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
   /** Bytes a download is answered with, by path under /api/storage/; a file's head path also has its chunk count. */
   final Map<String, byte[]> files = new ConcurrentHashMap<>();
   final Map<String, Integer> chunkCounts = new ConcurrentHashMap<>();
+  final Map<String, Integer> fileVersions = new ConcurrentHashMap<>();
   /** The status the next manifest PUT is refused with; 0 when it is taken. */
   private int nextPutRefusal;
 
@@ -80,7 +96,7 @@ final class StandInGateway {
           byte[] file = "GET".equals(exchange.getRequestMethod()) ? files.get(exchange.getRequestURI().getPath()) : null;
           if (file != null) {
             downloads.incrementAndGet();
-            exchange.getResponseHeaders().set(Consts.HEADER_STORAGE_VERSION, "1");
+            exchange.getResponseHeaders().set(Consts.HEADER_STORAGE_VERSION, String.valueOf(fileVersions.getOrDefault(exchange.getRequestURI().getPath(), 1)));
             exchange.getResponseHeaders().set(Consts.HEADER_CHUNK_COUNT, String.valueOf(chunkCounts.getOrDefault(exchange.getRequestURI().getPath(), 0)));
             exchange.getResponseHeaders().set("etag", "e");
             exchange.sendResponseHeaders(200, file.length);
@@ -88,11 +104,48 @@ final class StandInGateway {
             exchange.close();
             return;
           }
-          byte[] raw = readAll(exchange.getRequestBody());
-          if (keepUploads && "PUT".equals(exchange.getRequestMethod()) && exchange.getRequestURI().getPath().startsWith("/api/storage/")) {
-            files.put(exchange.getRequestURI().getPath(), raw); // served back by the GET above
+          if ("HEAD".equals(exchange.getRequestMethod()) && exchange.getRequestURI().getPath().startsWith("/api/storage/")) {
+            String path = exchange.getRequestURI().getPath();
+            if (files.containsKey(path)) {
+              int v = fileVersions.getOrDefault(path, 1);
+              exchange.getResponseHeaders().set(Consts.HEADER_STORAGE_VERSION, String.valueOf(v));
+              exchange.getResponseHeaders().set(Consts.HEADER_STORAGE_NEXT_VERSION, String.valueOf(v + 1));
+              exchange.sendResponseHeaders(200, -1);
+            } else {
+              exchange.sendResponseHeaders(404, -1);
+            }
+            exchange.close();
+            return;
           }
+          byte[] raw = readAll(exchange.getRequestBody());
           String body = new String(raw, "UTF-8");
+          if (keepUploads && "PUT".equals(exchange.getRequestMethod()) && exchange.getRequestURI().getPath().startsWith("/api/storage/")) {
+            String path = exchange.getRequestURI().getPath();
+            files.put(path, raw); // served back by the GET above
+            String pinnedHdr = exchange.getRequestHeaders().getFirst(Consts.HEADER_EXPECTED_VERSION);
+            fileVersions.put(path, pinnedHdr == null ? 1 : Integer.parseInt(pinnedHdr) + 1);
+          }
+          if ("/api/auth/reauth".equals(exchange.getRequestURI().getPath()) && nextReauthRawBody != null) {
+            String rawReply = nextReauthRawBody;
+            nextReauthRawBody = null;
+            int status = reauthStatus != 0 ? reauthStatus : 200;
+            byte[] reply = Helpers.utf8(rawReply);
+            exchange.sendResponseHeaders(status, reply.length);
+            exchange.getResponseBody().write(reply);
+            exchange.close();
+            return;
+          }
+          if (exchange.getRequestURI().getPath().startsWith("/api/auth/invite") && nextInviteRawBody != null) {
+            String rawReply = nextInviteRawBody;
+            int status = nextInviteRawStatus != 0 ? nextInviteRawStatus : 200;
+            nextInviteRawBody = null;
+            nextInviteRawStatus = 0;
+            byte[] reply = Helpers.utf8(rawReply);
+            exchange.sendResponseHeaders(status, reply.length);
+            exchange.getResponseBody().write(reply);
+            exchange.close();
+            return;
+          }
           String pinned = exchange.getRequestHeaders().getFirst(Consts.HEADER_EXPECTED_VERSION);
           Map<String, Object> answer =
               answer(exchange.getRequestMethod(), exchange.getRequestURI().getPath(), exchange.getRequestURI().getQuery(), body, pinned);
@@ -130,13 +183,74 @@ final class StandInGateway {
 
   private synchronized Map<String, Object> answer(String method, String path, String query, String body, String pinned) {
     int version = manifests.size();
+    if (path.startsWith("/api/auth/email/")) {
+      requestBodies.put(method + " " + path, Json.parseObject(body));
+      if (nextEmailStatus != 0) {
+        int s = nextEmailStatus;
+        nextEmailStatus = 0;
+        Map<String, Object> err = answer(s, false);
+        err.put("code", "INVALID_CODE");
+        return err;
+      }
+      return answer(200, true);
+    }
     if (path.equals("/api/auth/register")) {
+      if (nextRegisterAnswer != null) {
+        Map<String, Object> custom = nextRegisterAnswer;
+        nextRegisterAnswer = null;
+        return custom;
+      }
       manifests.add(Json.parseObject(body));
       return answer(200, true);
     }
     if (path.equals("/api/auth/login") || path.equals("/api/auth/reauth")) {
+      if (path.equals("/api/auth/login") && nextLoginAnswer != null) {
+        Map<String, Object> custom = nextLoginAnswer;
+        nextLoginAnswer = null;
+        return custom;
+      }
       Map<String, Object> refused = removal(Json.parseObject(body));
       if (refused != null) return refused;
+    }
+    if (path.startsWith("/api/auth/invite")) {
+      if (nextInviteAnswer != null) {
+        Map<String, Object> custom = nextInviteAnswer;
+        nextInviteAnswer = null;
+        return custom;
+      }
+      if (path.equals("/api/auth/invite") && method.equals("POST")) {
+        Map<String, Object> req = Json.parseObject(body);
+        requestBodies.put(method + " " + path, req);
+        String id = (String) req.get("inviteId");
+        invites.put(id, Json.obj("role", req.get("role"), "status", "pending"));
+        Map<String, Object> created = answer(200, true);
+        created.put("expiresAt", 123L);
+        return created;
+      }
+      String rest = path.substring("/api/auth/invite/".length());
+      if (rest.endsWith("/claim") && method.equals("POST")) {
+        String id = rest.substring(0, rest.length() - "/claim".length());
+        Map<String, Object> rec = invites.get(id);
+        if (rec == null) return answer(404, false);
+        Map<String, Object> req = Json.parseObject(body);
+        rec.put("status", "claimed");
+        rec.put("sealed", req.get("sealed"));
+        Map<String, Object> claimed = answer(200, true);
+        claimed.put("accountName", payload(committed()).get("name"));
+        claimed.put("role", rec.get("role"));
+        return claimed;
+      }
+      if (method.equals("GET")) {
+        Map<String, Object> rec = invites.get(rest);
+        Map<String, Object> got = answer(200, true);
+        got.put("status", rec == null ? "pending" : rec.get("status"));
+        if (rec != null && rec.get("sealed") != null) got.put("sealed", rec.get("sealed"));
+        return got;
+      }
+      if (method.equals("DELETE")) {
+        invites.remove(rest);
+        return answer(200, true);
+      }
     }
     if (path.equals("/api/auth/login")) {
       Map<String, Object> login = answer(200, true);
@@ -166,12 +280,34 @@ final class StandInGateway {
       return refreshed;
     }
     if (path.equals("/api/auth/logout")) return answer(200, true);
+    if (path.equals("/api/billing/plans") && method.equals("GET")) {
+      if (billingPlansAnswer != null) {
+        Map<String, Object> custom = billingPlansAnswer;
+        billingPlansAnswer = null;
+        return custom;
+      }
+      Map<String, Object> resp = answer(200, true);
+      resp.put("plans", Json.arr(Json.obj("id", "core", "name", "Core", "amount", 599L, "currency", "eur")));
+      return resp;
+    }
     if (path.startsWith("/api/billing/")) {
+      if (billingUrl instanceof Map) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> custom = (Map<String, Object>) billingUrl;
+        return custom;
+      }
       Map<String, Object> page = answer(200, true);
       page.put("url", billingUrl);
       return page;
     }
     if (path.startsWith("/api/storage/") && method.equals("DELETE")) {
+      if (nextStorageDeleteStatus != 0) {
+        int s = nextStorageDeleteStatus;
+        nextStorageDeleteStatus = 0;
+        return answer(s, false);
+      }
+      files.remove(path);
+      fileVersions.remove(path);
       Map<String, Object> trashed = answer(200, true);
       trashed.putAll(Json.obj("trashedAt", 1L, "expiresAt", 2L, "retentionDays", 30L, "blobsAffected", 1L, "bytesAffected", 1L));
       return trashed;
@@ -190,6 +326,10 @@ final class StandInGateway {
         int status = nextManifestGetStatus;
         nextManifestGetStatus = 0;
         return answer(status, false);
+      }
+      if (badManifestFetchBody) {
+        badManifestFetchBody = false;
+        return answer(200, false);
       }
       // Version n is manifests[n - 1]. Without `after`: the latest only.
       Map<String, Object> held = answer(200, true);

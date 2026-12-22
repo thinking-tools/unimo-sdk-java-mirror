@@ -15,11 +15,15 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -140,16 +144,22 @@ class CollectionControllerTest {
 
   @Test
   void aSaveTheGatewayTookAtOrBelowItsPinIsRefusedAndItsEditsStayPending() {
-    FakeRemote remote = new FakeRemote();
-    remote.onDownload = () -> CompletableFuture.completedFuture(blob("k", "a", 5));
-    CollectionController c = collection(remote);
-    KVContent kv = c.load(NO_SOCKET, false).join();
+    // 5 would let an older save pass as this one. 4 looks like a save a pull overtook, whose edits are dropped.
+    for (int version : new int[] {4, 5}) {
+      FakeRemote remote = new FakeRemote();
+      remote.onDownload = () -> CompletableFuture.completedFuture(blob("k", "a", 5));
+      CollectionController c = collection(remote);
+      KVContent kv = c.load(NO_SOCKET, false).join();
 
-    remote.onUpload = () -> stored(5); // the answer that would let an older save pass as this one
-    kv.set("k", "b");
-    assertEquals("COLLECTION_ROLLBACK", codeOf(assertThrows(CompletionException.class, () -> c.flush().join())));
-    assertTrue(kv.hasPending());
-    assertEquals(5, c.getVersion());
+      remote.onUpload = () -> stored(version);
+      kv.set("k", "b");
+      assertEquals("COLLECTION_ROLLBACK", codeOf(assertThrows(CompletionException.class, () -> c.flush().join())));
+      assertTrue(kv.hasPending());
+      assertEquals(5, c.getVersion());
+    }
+
+    CollectionController created = CollectionController.createNew("c", "KV", null, "member"); // holds no hash to compare
+    assertEquals("COLLECTION_ROLLBACK", codeOf(assertThrows(CodedException.class, () -> created.setInitialVersion(0, created.serialize()))));
   }
 
   @Test
@@ -354,6 +364,57 @@ class CollectionControllerTest {
   }
 
   @Test
+  void savesAskedForByTheThousandDuringAnUploadGoAsOne() throws Exception {
+    // Run one inside the other as the upload ended, they overflowed the stack, and no save ran again.
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob(null, null, 1));
+    CompletableFuture<Tasker.UploadResult> first = new CompletableFuture<>();
+    remote.onUpload = () -> first;
+    CollectionController c = collection(remote);
+    KVContent kv = c.load(NO_SOCKET, false).join();
+    kv.set("a", 1L);
+    c.save();
+    List<CompletableFuture<Void>> asked = new ArrayList<>();
+    for (long i = 0; i < 10_000; i++) {
+      kv.set("b", i);
+      asked.add(c.save());
+    }
+    remote.onUpload = () -> stored(3);
+
+    first.complete(new Tasker.UploadResult(2, "e", 0, 0));
+
+    for (CompletableFuture<Void> save : asked) save.get(3, TimeUnit.SECONDS);
+    List<Object[]> uploads = remote.uploaded();
+    assertEquals(2, uploads.size());
+    assertEquals(9_999L, contentOf(uploads.get(1)[0]).get("b"));
+    assertNull(kv.getPendingChanges());
+  }
+
+  @Test
+  void aSaveItsCallerCancelsHoldsUpNoLaterOne() throws Exception {
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob(null, null, 1));
+    CompletableFuture<Tasker.UploadResult> first = new CompletableFuture<>();
+    remote.onUpload = () -> first;
+    CollectionController c = collection(remote);
+    KVContent kv = c.load(NO_SOCKET, false).join();
+    kv.set("a", 1L);
+    c.save().cancel(false);
+    kv.set("b", 2L);
+    c.save().cancel(false);
+    c.save().cancel(false); // shares the one before
+    CompletableFuture<Void> shared = c.save();
+    assertEquals(1, remote.uploaded().size(), "the second save waits for the first one's upload");
+    remote.onUpload = () -> stored(3);
+
+    first.complete(new Tasker.UploadResult(2, "e", 0, 0));
+
+    shared.get(3, TimeUnit.SECONDS);
+    assertNull(kv.getPendingChanges());
+    assertEquals(3, c.getVersion());
+  }
+
+  @Test
   void aFlushThatMeetsANewerVersionMergesAndUploadsAgainBeforeItCompletes() {
     // Whoever flushes and then logs out must be able to rely on it: completed means stored.
     FakeRemote remote = new FakeRemote();
@@ -471,25 +532,49 @@ class CollectionControllerTest {
   }
 
   @Test
-  void nothingIsSavedLoadedOrScheduledAfterDispose() throws InterruptedException {
+  void nothingIsSavedLoadedOrScheduledAfterDispose() {
     // Logout disposes every collection: an edit still waiting for its save must not leave the device,
     // and nobody may be told it was saved.
     FakeRemote remote = new FakeRemote();
     remote.onDownload = () -> CompletableFuture.completedFuture(blob(null, null, 1));
     CollectionController c = collection(remote);
+    c.syncDebounceMs = 60_000; // looked at, never waited for
     KVContent kv = c.load(NO_SOCKET, true).join(); // auto-sync on: an edit queues a save
     kv.set("a", 1L);
+    ScheduledFuture<?> queued = c.syncTask;
+    CompletableFuture<Tasker.DownloadResult> late = new CompletableFuture<>();
+    remote.onDownload = () -> late;
+    CompletableFuture<Boolean> pulling = c.pullIfNewer(9);
 
     c.dispose();
+    late.complete(blob("theirs", 1L, 9));
+    assertFalse(pulling.join());
+    assertNull(kv.get("theirs"), "merged after dispose");
     kv.set("b", 2L);
-    Thread.sleep(1_100); // past the debounce: the save queued for "a" would have fired by now
 
-    assertTrue(remote.uploaded().isEmpty());
+    assertTrue(queued.isCancelled());
+    assertNull(c.syncTask, "scheduled after dispose");
     assertEquals("DISPOSED", codeOf(assertThrows(CompletionException.class, () -> c.flush().join())));
     assertEquals("DISPOSED", codeOf(assertThrows(CompletionException.class, () -> c.load(NO_SOCKET, true).join())));
     assertEquals(false, c.pullIfNewer(9).join());
     assertTrue(remote.uploaded().isEmpty());
-    assertEquals(1, remote.downloads.get());
+    assertEquals(2, remote.downloads.get(), "the load, and the pull from before");
+  }
+
+  @Test
+  void aPullWhoseListenerDisposesSchedulesNoSave() {
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob(null, null, 1));
+    CollectionController c = collection(remote);
+    c.syncDebounceMs = 60_000; // looked at, never waited for
+    KVContent kv = c.load(NO_SOCKET, false).join();
+    kv.set("a", 1L);
+    kv.data.onChange(m -> c.dispose());
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob("theirs", 1L, 2));
+
+    assertTrue(c.pullIfNewer(2).join());
+
+    assertNull(c.syncTask, "an edit must not leave the device after logout");
   }
 
   @Test
@@ -573,5 +658,202 @@ class CollectionControllerTest {
     assertTrue(c.hasFailedSave());
     assertTrue(c.syncTask == null || c.syncTask.isCancelled(), "permanent error must not schedule a retry");
     c.dispose();
+  }
+
+  @Test
+  void theRetryAfterAConflictTakesOverTheSaveItsPullScheduled() {
+    // The pull schedules a save for the edits still pending; the retry carries them. Refused for good, that
+    // save must not try them again.
+    FakeRemote remote = new FakeRemote();
+    AtomicReference<Tasker.DownloadResult> server = new AtomicReference<>(blob(null, null, 1));
+    remote.onDownload = () -> CompletableFuture.completedFuture(server.get());
+    CollectionController c = collection(remote);
+    c.syncDebounceMs = 60_000; // looked at, never waited for
+    c.load(NO_SOCKET, false).join().set("a", 1L);
+    server.set(blob("other", "device", 2));
+    AtomicInteger asked = new AtomicInteger();
+    remote.onUpload = () -> asked.incrementAndGet() == 1 ? refused("CAS VERSION_MISMATCH", "VERSION_MISMATCH") : refused("Unauthorized", "UNAUTHORIZED");
+
+    assertEquals("UNAUTHORIZED", codeOf(assertThrows(CompletionException.class, () -> c.flush().join())));
+
+    assertEquals(2, remote.uploaded().size());
+    assertTrue(c.syncTask.isCancelled());
+    c.dispose();
+  }
+
+  @Test
+  void aQueuedSaveTakesOverTheRetryTheFailedOneBeforeItScheduled() {
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob(null, null, 1));
+    CompletableFuture<Tasker.UploadResult> first = new CompletableFuture<>();
+    remote.onUpload = () -> first;
+    CollectionController c = collection(remote);
+    c.syncDebounceMs = 60_000; // looked at, never waited for
+    KVContent kv = c.load(NO_SOCKET, true).join(); // auto-sync: a failure that passes by itself is tried again
+    kv.set("a", 1L);
+    c.flush();
+    CompletableFuture<Void> queued = c.flush();
+    remote.onUpload = () -> refused("Unauthorized", "UNAUTHORIZED");
+
+    first.completeExceptionally(new IOException("offline")); // a retry is scheduled, then the queued save runs
+
+    assertEquals("UNAUTHORIZED", codeOf(assertThrows(CompletionException.class, queued::join)));
+    assertEquals(2, remote.uploaded().size());
+    assertTrue(c.syncTask.isCancelled(), "the queued save carried what the retry was for");
+    c.dispose();
+  }
+
+  @Test
+  void aQueuedSaveThatCannotSerializeLeavesNoRetryScheduledBeforeIt() {
+    // A value no save can carry fails for good, like a refusal: no timer is left to fail it again.
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob(null, null, 1));
+    CompletableFuture<Tasker.UploadResult> first = new CompletableFuture<>();
+    remote.onUpload = () -> first;
+    CollectionController c = collection(remote);
+    c.syncDebounceMs = 60_000; // looked at, never waited for
+    KVContent kv = c.load(NO_SOCKET, true).join();
+    Map<String, Object> nested = new HashMap<>();
+    kv.set("a", nested);
+    c.flush();
+    CompletableFuture<Void> queued = c.flush();
+    nested.put("n", Double.NaN); // changed after set() checked it: only the queued save finds out
+
+    first.completeExceptionally(new IOException("offline")); // a retry is scheduled, then the queued save runs
+
+    assertEquals("UNSAVEABLE_VALUE", codeOf(assertThrows(CompletionException.class, queued::join)));
+    assertEquals(1, remote.uploaded().size());
+    assertTrue(c.syncTask.isCancelled());
+    c.dispose();
+  }
+
+  /** How many uploads a flush makes when the gateway refuses each with {@code code}, worded {@code message}. */
+  private static int uploadsOfAFlushRefusedWith(String message, String code) {
+    FakeRemote remote = new FakeRemote();
+    Tasker.DownloadResult held = blob(null, null, 1); // one save: each pull of it must hash as the load did
+    remote.onDownload = () -> CompletableFuture.completedFuture(held);
+    remote.onUpload = () -> refused(message, code);
+    CollectionController c = collection(remote);
+    c.load(NO_SOCKET, false).join().set("a", 1L);
+    assertEquals(code, codeOf(assertThrows(CompletionException.class, () -> c.flush().join())));
+    c.dispose();
+    return remote.uploaded().size();
+  }
+
+  @Test
+  void onlyAnUploadRefusedWithAConflictCodePullsAndUploadsAgain() {
+    assertEquals(3, uploadsOfAFlushRefusedWith("Multi-chunk upload CAS failed after retries", "CAS_FAILED"));
+    // The words alone make no conflict: no pull merges anything that could resolve these.
+    assertEquals(1, uploadsOfAFlushRefusedWith("head PUT failed: 400 (CAS header)", "HTTP_400"));
+    assertEquals(1, uploadsOfAFlushRefusedWith("Unauthorized: VERSION_MISMATCH", "UNAUTHORIZED"));
+  }
+
+  @Test
+  void aSaveTheFirstLoadOvertookIsStoredWithoutAFailure() {
+    // A gateway took a save pinned to 0 while the load it served brought a later version: no pull holds that one.
+    FakeRemote remote = new FakeRemote();
+    CompletableFuture<Tasker.DownloadResult> download = new CompletableFuture<>();
+    remote.onDownload = () -> download;
+    CompletableFuture<Tasker.UploadResult> upload = new CompletableFuture<>();
+    remote.onUpload = () -> upload;
+    CollectionController c = collection(remote);
+    c.load(NO_SOCKET, false);
+    c.serialize(); // an empty content, ahead of the load
+    KVContent kv = c.content();
+    kv.set("a", 1L);
+    CompletableFuture<Void> saving = c.save();
+    download.complete(blob("b", 2L, 5));
+
+    upload.complete(new Tasker.UploadResult(1, "e", 0, 0));
+
+    saving.join();
+    assertFalse(c.hasFailedSave());
+    assertEquals(5, c.getVersion());
+    assertEquals(2L, kv.get("b"));
+    assertNull(kv.getPendingChanges());
+  }
+
+  @Test
+  void aSaveQueuedBehindAnOvertakenUploadIsPinnedToWhatThePullBroughtAndCarriesOnlyItsOwnEdit() {
+    FakeRemote remote = new FakeRemote();
+    AtomicReference<Tasker.DownloadResult> server = new AtomicReference<>(blob("k", "a", 5));
+    remote.onDownload = () -> CompletableFuture.completedFuture(server.get());
+    CompletableFuture<Tasker.UploadResult> upload = new CompletableFuture<>();
+    remote.onUpload = () -> upload;
+    CollectionController c = collection(remote);
+    KVContent kv = c.load(NO_SOCKET, false).join();
+    kv.set("k", "b");
+    c.save();
+    server.set(blob("k", "c", 7));
+    c.pullIfNewer(7).join(); // b laid over c while the upload of b is on its way
+    kv.set("x", 1L);
+    CompletableFuture<Void> queued = c.save();
+    remote.onUpload = () -> stored(8);
+
+    upload.complete(new Tasker.UploadResult(6, "e", 0, 0));
+    queued.join();
+
+    List<Object[]> uploads = remote.uploaded();
+    assertEquals(2, uploads.size());
+    assertEquals(7, uploads.get(1)[1], "pinned to what the pull brought");
+    assertEquals("c", contentOf(uploads.get(1)[0]).get("k"), "the later version wins the key both changed");
+    assertEquals(1L, contentOf(uploads.get(1)[0]).get("x"));
+    assertNull(kv.getPendingChanges());
+    assertEquals(8, c.getVersion());
+    c.dispose();
+  }
+
+  @Test
+  void aSaveThatCannotSerializeFailsAndLetsTheSaveQueuedBehindItRun() throws Exception {
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob(null, null, 1));
+    CompletableFuture<Tasker.UploadResult> first = new CompletableFuture<>();
+    remote.onUpload = () -> first;
+    CollectionController c = collection(remote);
+    KVContent kv = c.load(NO_SOCKET, false).join();
+    kv.set("a", 1L);
+    c.save();
+    Map<String, Object> nested = new HashMap<>();
+    kv.set("b", nested);
+    nested.put("n", Double.NaN); // changed after set() checked it: only a save finds out
+    CompletableFuture<Void> unsaveable = c.save();
+    CompletableFuture<Void> behind = c.save();
+    remote.onUpload = () -> stored(3);
+
+    first.complete(new Tasker.UploadResult(2, "e", 0, 0));
+
+    assertEquals("UNSAVEABLE_VALUE", codeOf(assertThrows(ExecutionException.class, () -> unsaveable.get(5, TimeUnit.SECONDS)).getCause()));
+    assertEquals("UNSAVEABLE_VALUE", codeOf(assertThrows(ExecutionException.class, () -> behind.get(5, TimeUnit.SECONDS)).getCause()));
+    nested.put("n", 1L);
+    c.save().get(5, TimeUnit.SECONDS);
+    assertEquals(2, remote.uploaded().size());
+    assertNull(kv.getPendingChanges(), "nothing the failed saves held back is lost");
+    c.dispose();
+  }
+
+  @Test
+  void aSaveAskedForOnceTheOneBeforeHasReadTheEditsIsASaveOfItsOwn() throws Exception {
+    // Shared with the save whose blob is made already, the edit would be told saved and never uploaded.
+    FakeRemote remote = new FakeRemote();
+    remote.onDownload = () -> CompletableFuture.completedFuture(blob(null, null, 1));
+    CollectionController c = collection(remote);
+    KVContent kv = c.load(NO_SOCKET, false).join();
+    AtomicReference<CompletableFuture<Void>> later = new AtomicReference<>();
+    remote.onUpload =
+        () -> {
+          remote.onUpload = () -> stored(3);
+          kv.set("b", 2L); // the first save has read the edits: this one is not among them
+          later.set(c.save());
+          return stored(2);
+        };
+    kv.set("a", 1L);
+
+    c.save().get(3, TimeUnit.SECONDS);
+    later.get().get(3, TimeUnit.SECONDS);
+
+    List<Object[]> uploads = remote.uploaded();
+    assertEquals(2, uploads.size());
+    assertEquals(2L, contentOf(uploads.get(1)[0]).get("b"));
+    assertNull(kv.getPendingChanges());
   }
 }

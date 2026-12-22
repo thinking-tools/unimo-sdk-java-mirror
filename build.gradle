@@ -1,6 +1,7 @@
 plugins {
     id 'java-library'
     id 'maven-publish'
+    id 'jacoco'
 }
 
 group = 'com.unimo'
@@ -42,6 +43,38 @@ test {
     useJUnitPlatform()
     testLogging {
         events 'passed', 'failed', 'skipped'
+    }
+    finalizedBy jacocoTestReport
+}
+
+jacocoTestReport {
+    dependsOn test
+    reports {
+        xml.required = true
+        html.required = true
+    }
+    doLast {
+        def xmlFile = reports.xml.outputLocation.get().asFile
+        def factory = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+        factory.setFeature('http://apache.org/xml/features/nonvalidating/load-external-dtd', false)
+        def nodes = factory.newDocumentBuilder().parse(xmlFile).documentElement.childNodes
+        def counts = [:]
+        for (int i = 0; i < nodes.length; i++) {
+            def n = nodes.item(i)
+            if (n.nodeName == 'counter') {
+                def covered = n.attributes.getNamedItem('covered').nodeValue.toLong()
+                def missed = n.attributes.getNamedItem('missed').nodeValue.toLong()
+                counts[n.attributes.getNamedItem('type').nodeValue] = [covered, covered + missed]
+            }
+        }
+        def (lineCov, lineTot) = counts['LINE']
+        def (brCov, brTot) = counts['BRANCH']
+        def pct = lineTot ? Math.round(lineCov * 1000.0 / lineTot) / 10.0 : 0.0
+        def brPct = brTot ? Math.round(brCov * 1000.0 / brTot) / 10.0 : 0.0
+        def color = pct >= 90 ? 'brightgreen' : pct >= 75 ? 'yellow' : 'red'
+        def badge = new File(xmlFile.parentFile, 'coverage.json')
+        badge.text = """{"schemaVersion":1,"label":"coverage","message":"${pct}%","color":"${color}"}"""
+        logger.lifecycle("JaCoCo line coverage: ${pct}% (${lineCov}/${lineTot}), branch coverage: ${brPct}% (${brCov}/${brTot})")
     }
 }
 

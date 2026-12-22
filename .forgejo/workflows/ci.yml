@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: 21
+
+      - name: test and coverage
+        run: bash ./gradlew check jacocoTestReport --stacktrace
+
+      # The README's coverage badge reads coverage.json (a shields.io endpoint) from the `badges` branch.
+      # BADGE_TOKEN: a Forgejo access token with repository write access, saved as a repository secret.
+      - name: publish coverage badge
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          BADGE_TOKEN: ${{ secrets.BADGE_TOKEN }}
+        run: |
+          [ -n "$BADGE_TOKEN" ] || { echo '::error::the BADGE_TOKEN secret is not set'; exit 1; }
+          dir=$(mktemp -d)
+          cp build/reports/jacoco/test/coverage.json "$dir/coverage.json"
+          cd "$dir"
+          git init -q -b badges
+          git add coverage.json
+          git -c user.name=ci -c user.email=ci@localhost commit -qm 'coverage badge'
+          # one commit, replaced on every run, so the branch never grows
+          git push -qf "https://ci:${BADGE_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git" badges

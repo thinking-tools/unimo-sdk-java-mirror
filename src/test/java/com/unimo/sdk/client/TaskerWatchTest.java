@@ -1,15 +1,18 @@
 package com.unimo.sdk.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.unimo.sdk.crypto.CodedException;
 import com.unimo.sdk.shared.Json;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ScheduledFuture;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -103,7 +106,7 @@ class TaskerWatchTest {
   }
 
   @Test
-  void aRefreshTheGatewayDidNotAnswerIsAskedAgainAndOneItRefusedIsNot() throws Exception {
+  void aRefreshTheGatewayDidNotAnswerIsAskedAgainAndOneItRefusedIsNot() {
     List<ConnectionRecoveryTest.FakeSocket> sockets = new CopyOnWriteArrayList<>();
     Connection c = ConnectionRecoveryTest.fakeConnection(sockets);
     sockets.get(0).open(); // a retry waits for an open socket: a closed one catches up when it reopens
@@ -123,11 +126,34 @@ class TaskerWatchTest {
     t.route(Json.obj("vaultId", "v1", "kind", "blob_put", "fileId", "notes", "version", 7L));
     t.route(Json.obj("vaultId", "v1", "kind", "blob_put", "fileId", "history", "version", 7L));
 
-    long deadline = System.currentTimeMillis() + 5_000;
-    while (unanswered.size() < 2 && System.currentTimeMillis() < deadline) Thread.sleep(20);
-    Thread.sleep(300); // a retry of the refused one would be due by now too
+    assertEquals(Collections.singleton(w.files.get("notes")), t.retries.keySet());
+    ((Runnable) t.retries.get(w.files.get("notes"))).run(); // now, not when its time comes
     assertEquals(Arrays.asList(7, 7), unanswered); // asked again for the version the frame announced
     assertEquals(Arrays.asList(7), refused);
     c.stop();
+  }
+
+  @Test
+  void destroyLeavesNoRetryAndARefreshStillOnItsWayTellsNoListener() {
+    Tasker t = live();
+    List<String> told = new CopyOnWriteArrayList<>();
+    t.onRemoteChange(told::add);
+    CompletableFuture<Boolean> merging = new CompletableFuture<>();
+    CompletableFuture<Boolean> cut = new CompletableFuture<>();
+    Tasker.VaultWatch w = t.hook("v1", known -> merging);
+    w.files.put("notes", known -> failed(new IOException("offline"))); // a retry waits for this one
+    w.files.put("history", known -> cut);
+    t.catchUp();
+    assertEquals(1, t.retries.size());
+    ScheduledFuture<?> waiting = t.retries.values().iterator().next();
+
+    t.destroy();
+    merging.complete(true); // merged after all
+    cut.completeExceptionally(new IOException("Canceled")); // as Account.destroy() fails what is on its way
+    t.route(Json.obj("vaultId", "v1", "kind", "blob_put", "fileId", "notes", "version", 7L));
+
+    assertTrue(waiting.isCancelled());
+    assertTrue(t.retries.isEmpty(), "nothing is asked again");
+    assertEquals(Collections.emptyList(), told);
   }
 }

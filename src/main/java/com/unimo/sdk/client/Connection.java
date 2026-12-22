@@ -81,8 +81,9 @@ public final class Connection {
   private static final String NOT_CONNECTED = "WebSocket not connected";
   /** Answered with a {@code pong} frame by the gateway. */
   private static final String PING = "{\"type\":\"ping\"}";
-  /** Backs the {@link WsRequest} per-request timeouts and the reconnect schedule. */
-  private static final ScheduledExecutorService SCHED =
+  /** Backs the {@link WsRequest} per-request timeouts, the reconnect schedule and the probes. One thread:
+   *  package-private for a test that waits its turn behind them. */
+  static final ScheduledExecutorService SCHED =
       Executors.newScheduledThreadPool(
           1,
           r -> {
